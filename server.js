@@ -42,6 +42,7 @@ const sessions = new Map();
  */
 /** @type {Map<string, Hub>} */
 const hubs = new Map();
+const MAX_WS_BUFFER = 1 << 20; // 1 MiB queued per browser socket
 
 class Hub {
   static for(client, instruments) {
@@ -71,9 +72,16 @@ class Hub {
     this.msgId = 0;
   }
 
-  broadcast(obj) {
-    const s = JSON.stringify(obj);
-    for (const c of this.clients) if (c.readyState === WebSocket.OPEN) c.send(s);
+  /** @param {string} [instrument] if set, only sockets subscribed to it receive the message */
+  broadcast(obj, instrument) {
+    let s;
+    for (const c of this.clients) {
+      if (c.readyState !== WebSocket.OPEN) continue;
+      if (instrument && !(c.subs && c.subs.has(instrument))) continue;
+      // a slow phone on a bad network: drop ticks rather than buffer them in RAM
+      if (instrument && c.bufferedAmount > MAX_WS_BUFFER) continue;
+      c.send((s ??= JSON.stringify(obj)));
+    }
   }
 
   status() {
@@ -126,7 +134,7 @@ class Hub {
       }
       if (kind === 'ticks' && msg && msg.instrument && msg.bid !== undefined) {
         this.lastTicks.set(msg.instrument, msg);
-        this.broadcast({ t: 'tick', d: msg });
+        this.broadcast({ t: 'tick', d: msg }, msg.instrument);
       } else {
         this.broadcast({ t: kind === 'ticks' ? 'tickctl' : 'event', d: msg });
       }
@@ -266,10 +274,19 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
-app.get('/web', (req, res) => res.sendFile(path.join(__dirname, 'public', 'desktop.html')));
+// HTML/JS/CSS always revalidate (ETag makes the check cheap) so an edit or deploy shows up on the next load;
+// icons are cached for an hour; the vendored chart library only changes with npm install.
+const noCacheHtml = (res, file) => {
+  if (/\.(html|js|css)$/.test(file)) res.setHeader('Cache-Control', 'no-cache');
+};
+app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: '1h', setHeaders: noCacheHtml }));
+app.get('/web', (req, res) =>
+  res.sendFile(path.join(__dirname, 'public', 'desktop.html'), { headers: { 'Cache-Control': 'no-cache' } }),
+);
 app.get('/vendor/lightweight-charts.js', (req, res) =>
-  res.sendFile(path.join(__dirname, 'node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js')),
+  res.sendFile(path.join(__dirname, 'node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js'), {
+    maxAge: '7d',
+  }),
 );
 
 // naive login throttling
@@ -531,49 +548,57 @@ app.get('/api/history/:kind', auth, async (req, res) => {
   res.status(404).end();
 });
 
-// Bulk close / cancel. Runs sequentially; the client throttle keeps it within rate limits.
+// Bulk close / cancel / SL. Each phase runs up to BULK_CONCURRENCY requests at once; the client
+// throttle (Limiter) still keeps every call within the account's rate limits.
+const BULK_CONCURRENCY = 4;
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return out;
+}
+
 app.post('/api/bulk', auth, async (req, res) => {
   const b = req.body || {};
-  const close = Array.isArray(b.close) ? b.close.slice(0, 200) : [];
-  const cancel = Array.isArray(b.cancel) ? b.cancel.slice(0, 200) : [];
+  const s = req.s;
+  const list = (v) => (Array.isArray(v) ? v.slice(0, 200).filter((x) => x !== null && x !== undefined) : []);
+  const close = list(b.close);
+  const cancel = list(b.cancel);
   // sl: [{ position_id, order_id?, stop_loss_price }] — set SL (e.g. breakeven), keep TP
-  const sl = Array.isArray(b.sl) ? b.sl.slice(0, 200) : [];
-  const results = [];
-  for (const x of sl) {
-    const id = String(x.position_id);
-    try {
-      const price = str(x.stop_loss_price);
-      if (!price) throw new UserError('Thiếu giá SL');
-      const r = x.order_id
-        ? await req.s.client.modifyOrder(String(x.order_id), { stop_loss_price: price })
-        : await req.s.client.placeOrder({ type: 'sltp', position_id: id, stop_loss_price: price });
-      results.push({ kind: 'sl', id, ok: true, operation_id: r && r.operation_id });
-    } catch (e) {
-      results.push({ kind: 'sl', id, ok: false, error: e.body?.error_message || e.message });
-    }
-  }
-  for (const id of cancel) {
-    try {
-      const r = await req.s.client.cancelOrder(String(id));
-      results.push({ kind: 'cancel', id: String(id), ok: true, operation_id: r && r.operation_id });
-    } catch (e) {
-      results.push({ kind: 'cancel', id: String(id), ok: false, error: e.body?.error_message || e.message });
-    }
-  }
-  for (const p of close) {
-    const id = String(p.id);
-    try {
-      let extra = {};
-      if (p.instrument && req.s.instruments.has(p.instrument) && (p.direction === 'buy' || p.direction === 'sell')) {
-        extra = await instantParams(req.s, p.instrument, p.direction === 'buy' ? 'sell' : 'buy');
-      }
-      const r = await req.s.client.closePosition(id, extra);
-      results.push({ kind: 'close', id, ok: true, operation_id: r && r.operation_id });
-    } catch (e) {
-      results.push({ kind: 'close', id, ok: false, error: e.body?.error_message || e.message });
-    }
-  }
-  console.log(`[${req.s.client.accountId}] bulk: ${results.filter((r) => r.ok).length}/${results.length} ok`);
+  const sl = list(b.sl);
+  const run = (kind, id, fn) =>
+    fn().then(
+      (r) => ({ kind, id, ok: true, operation_id: r && r.operation_id }),
+      (e) => ({ kind, id, ok: false, error: e.body?.error_message || e.message }),
+    );
+  const results = [
+    ...(await pool(sl, BULK_CONCURRENCY, (x) =>
+      run('sl', String(x.position_id), async () => {
+        const price = str(x.stop_loss_price);
+        if (!price) throw new UserError('Thiếu giá SL');
+        return x.order_id
+          ? s.client.modifyOrder(String(x.order_id), { stop_loss_price: price })
+          : s.client.placeOrder({ type: 'sltp', position_id: String(x.position_id), stop_loss_price: price });
+      }),
+    )),
+    ...(await pool(cancel, BULK_CONCURRENCY, (id) => run('cancel', String(id), () => s.client.cancelOrder(String(id))))),
+    ...(await pool(close, BULK_CONCURRENCY, (p) =>
+      run('close', String(p.id), async () => {
+        let extra = {};
+        if (p.instrument && s.instruments.has(p.instrument) && (p.direction === 'buy' || p.direction === 'sell')) {
+          extra = await instantParams(s, p.instrument, p.direction === 'buy' ? 'sell' : 'buy');
+        }
+        return s.client.closePosition(String(p.id), extra);
+      }),
+    )),
+  ];
+  console.log(`[${s.client.accountId}] bulk: ${results.filter((r) => r.ok).length}/${results.length} ok`);
   res.json({ results });
 });
 
@@ -600,19 +625,69 @@ app.use((err, req, res, next) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
 
-server.on('upgrade', (req, socket, head) => {
-  if (new URL(req.url, 'http://x').pathname !== '/ws') return socket.destroy();
-  const sid = Object.fromEntries(
-    (req.headers.cookie || '').split(';').map((p) => {
-      const i = p.indexOf('=');
-      return [p.slice(0, i).trim(), decodeURIComponent(p.slice(i + 1))];
-    }),
-  )[COOKIE];
-  getSession(sid).then((s) => {
-  if (!s) {
-    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-    return socket.destroy();
+// Never throws: a malformed Cookie header must not crash the process.
+function cookieValue(header, name) {
+  for (const part of String(header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0 || part.slice(0, i).trim() !== name) continue;
+    const raw = part.slice(i + 1).trim();
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
   }
+  return undefined;
+}
+
+// Cross-site WebSocket hijacking guard: the browser's Origin must match this server's host
+// (or one listed in ALLOWED_ORIGINS, comma-separated full origins).
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
+);
+function originOk(req) {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function reject(socket, status, text) {
+  try {
+    socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    /* ignore */
+  }
+  socket.destroy();
+}
+
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => socket.destroy());
+  try {
+    if (!req.url || !req.url.startsWith('/ws') || new URL(req.url, 'http://x').pathname !== '/ws') return socket.destroy();
+    if (!originOk(req)) return reject(socket, 403, 'Forbidden');
+    const sid = cookieValue(req.headers.cookie, COOKIE);
+    getSession(sid)
+      .then((s) => {
+        if (socket.destroyed) return;
+        if (!s) return reject(socket, 401, 'Unauthorized');
+        acceptSocket(s, req, socket, head);
+      })
+      .catch((e) => {
+        console.error('ws upgrade failed:', e && e.message);
+        reject(socket, 500, 'Internal Server Error');
+      });
+  } catch (e) {
+    console.error('ws upgrade error:', e && e.message);
+    reject(socket, 400, 'Bad Request');
+  }
+});
+
+function acceptSocket(s, req, socket, head) {
   wss.handleUpgrade(req, socket, head, (ws) => {
     ws.subs = new Set();
     ws.isAlive = true;
@@ -621,8 +696,9 @@ server.on('upgrade', (req, socket, head) => {
     s.touch();
     s.hub.ensureStreams();
     ws.send(JSON.stringify(s.hub.status()));
-    for (const t of s.lastTicks.values()) ws.send(JSON.stringify({ t: 'tick', d: t }));
+    // last ticks are sent per instrument once the client subscribes
     ws.on('pong', () => (ws.isAlive = true));
+    ws.on('error', (e) => console.warn('browser ws error:', e.message));
     ws.on('message', (buf) => {
       let m;
       try {
@@ -630,10 +706,13 @@ server.on('upgrade', (req, socket, head) => {
       } catch {
         return;
       }
+      if (!m || typeof m !== 'object') return;
       if (m.type === 'subscribe' && Array.isArray(m.instruments)) {
-        ws.subs = new Set(m.instruments.filter((i) => s.instruments.has(i)).slice(0, 100));
+        const prev = ws.subs;
+        ws.subs = new Set(m.instruments.filter((i) => typeof i === 'string' && s.instruments.has(i)).slice(0, 100));
         s.hub.syncTickSubs();
         for (const i of ws.subs) {
+          if (prev.has(i)) continue;
           const t = s.lastTicks.get(i);
           if (t) ws.send(JSON.stringify({ t: 'tick', d: t }));
         }
@@ -644,8 +723,7 @@ server.on('upgrade', (req, socket, head) => {
       s.hub.dropClient(ws);
     });
   });
-  });
-});
+}
 
 setInterval(() => {
   for (const ws of wss.clients) {
@@ -657,6 +735,13 @@ setInterval(() => {
     ws.ping();
   }
 }, 25000).unref();
+
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e));
+process.on('uncaughtException', (e) => {
+  // state may be inconsistent: log and let pm2 restart us
+  console.error('uncaughtException:', e);
+  process.exit(1);
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`Exness WebTrader listening on http://${HOST}:${PORT}`);

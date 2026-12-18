@@ -58,12 +58,19 @@ const DEFAULT_RULES = [
 ];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Trading calls jump ahead of market-data/history GETs when competing for the global budget.
+const TRADING_OPS = new Set(['openPosition', 'closePosition', 'placePendingOrder', 'modifyOrder', 'cancelPendingOrder']);
+const MARGIN_MS = 60; // safety margin for clock/latency skew
+
 class Limiter {
   constructor() {
     this.global = { limit: 15, windowMs: 1000 };
     this.perOp = new Map(DEFAULT_RULES.map((r) => [r[2], { limit: r[3], windowMs: 1000 }]));
     this.hits = new Map(); // key -> timestamps
-    this.chain = Promise.resolve();
+    /** @type {{op: string|null, prio: number, seq: number, resolve: () => void}[]} */
+    this.queue = [];
+    this.seq = 0;
+    this.timer = null;
   }
   opFor(method, path) {
     const p = path.split('?')[0];
@@ -79,30 +86,46 @@ class Limiter {
       if (m.api_operation_id && rl && rl.limit) this.perOp.set(m.api_operation_id, { limit: rl.limit, windowMs: (rl.window_seconds || 1) * 1000 });
     }
   }
-  // Serialise acquisition so requests are admitted in FIFO order.
+  /**
+   * Resolves when a request for `op` may be sent. Requests of the same operation keep FIFO order,
+   * but one operation waiting for its own per-second budget never holds up a different operation.
+   */
   acquire(op) {
-    const run = this.chain.then(() => this._acquire(op));
-    this.chain = run.catch(() => {});
-    return run;
+    return new Promise((resolve) => {
+      this.queue.push({ op, prio: TRADING_OPS.has(op) ? 0 : 1, seq: this.seq++, resolve });
+      this.pump();
+    });
   }
-  async _acquire(op) {
-    const margin = 60; // ms safety margin for clock/latency skew
-    for (;;) {
-      const now = Date.now();
-      const waits = [];
-      for (const [key, rule] of [['*', this.global], [op, op && this.perOp.get(op)]]) {
-        if (!key || !rule) continue;
-        const arr = (this.hits.get(key) || []).filter((t) => now - t < rule.windowMs + margin);
-        this.hits.set(key, arr);
-        if (arr.length >= rule.limit) waits.push(arr[0] + rule.windowMs + margin - now);
-      }
-      if (!waits.length) {
+  // ms until `key` has room (0 = now); prunes old hits.
+  wait(key, rule, now) {
+    const arr = (this.hits.get(key) || []).filter((t) => now - t < rule.windowMs + MARGIN_MS);
+    this.hits.set(key, arr);
+    return arr.length < rule.limit ? 0 : arr[arr.length - rule.limit] + rule.windowMs + MARGIN_MS - now;
+  }
+  pump() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    const now = Date.now();
+    this.queue.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
+    const blockedOps = new Set(); // keep FIFO within an operation
+    const keep = [];
+    let next = Infinity;
+    for (const w of this.queue) {
+      const rule = w.op ? this.perOp.get(w.op) : null;
+      const key = rule ? w.op : null;
+      const t = key && blockedOps.has(key) ? Infinity : Math.max(this.wait('*', this.global, now), rule ? this.wait(key, rule, now) : 0);
+      if (t <= 0) {
         this.hits.get('*').push(now);
-        if (op && this.perOp.get(op)) this.hits.get(op).push(now);
-        return;
+        if (key) this.hits.get(key).push(now);
+        w.resolve();
+      } else {
+        if (key) blockedOps.add(key);
+        keep.push(w);
+        if (t < next) next = t;
       }
-      await sleep(Math.max(...waits));
     }
+    this.queue = keep;
+    if (keep.length) this.timer = setTimeout(() => this.pump(), Math.max(1, Number.isFinite(next) ? next : 50));
   }
 }
 
