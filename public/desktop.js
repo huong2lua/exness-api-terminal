@@ -7,7 +7,7 @@
     logout, saveWatch, resubscribe,
     convert, posPnl, floatingPnl, accountSummary, sltpOf, pendingOrders, beCandidates,
     sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs,
+    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
   } = window.WT;
 
   const D = {
@@ -19,7 +19,11 @@
     drag: null,
     posKey: '',
     ordKey: '',
+    onlySym: LS.get('dOnlySym', false), // bottom tables: only the chart's symbol
   };
+  // Filter for the bottom tables (positions, pending orders, history).
+  const ofChart = (x) => !D.onlySym || x.instrument === S.chart.sym;
+  const emptyMsg = (what) => `Không có ${what}${D.onlySym ? ` cho ${esc(S.chart.sym)}` : ''}`;
   const isPendingKind = () => $('#dOrder').kind.value !== 'market';
   const pendSide = () => $('#dOrder').kind.value.split('-')[0];
   const pendType = () => $('#dOrder').kind.value.split('-')[1];
@@ -57,6 +61,15 @@
   hooks.account = () => { renderSummary(); renderHeaderPnl(); };
 
   $('#dLogout').addEventListener('click', logout);
+
+  /* ------------------------------------------------------------ theme */
+  $('#dTheme').value = WTTheme.mode();
+  $('#dTheme').addEventListener('change', (e) => WTTheme.set(e.target.value));
+  window.addEventListener('wt-theme', () => {
+    if (!S.chart.api) return;
+    S.chart.api.applyOptions(WTTheme.chartOptions());
+    drawLines(); // axis labels use the background colour
+  });
 
   /* ------------------------------------------------------------ header & account */
   function renderHeaderPnl() {
@@ -127,7 +140,7 @@
     $('#dChartSym').textContent = sym;
     $('#dOrdSym').textContent = sym;
     $$('#dQuotes tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.sym === sym));
-    if (changed) { clearPendPrice(); resubscribe(); loadChart(); }
+    if (changed) { clearPendPrice(); resubscribe(); loadChart(); if (D.onlySym) refilterTables(); }
     const c = await cond(sym);
     if (c) {
       $('#dSpecs').textContent = `Min ${c.volume_min} · Step ${c.volume_step} · Max ${c.volume_max} · Hợp đồng ${c.contract_size} · ${c.exec_mode || ''}`;
@@ -144,12 +157,11 @@
     const el = $('#dChart');
     const chart = LW.createChart(el, {
       autoSize: true,
-      layout: { background: { color: '#0f1115' }, textColor: '#8b93a1', fontSize: 11, attributionLogo: true },
-      grid: { vertLines: { color: '#1b1f27' }, horzLines: { color: '#1b1f27' } },
-      rightPriceScale: { borderColor: '#2a2f3a' },
-      timeScale: { borderColor: '#2a2f3a', timeVisible: true, secondsVisible: false, rightOffset: 8 },
+      layout: { fontSize: 11, attributionLogo: true },
+      timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
       crosshair: { mode: LW.CrosshairMode.Normal },
     });
+    chart.applyOptions(WTTheme.chartOptions());
     const series = chart.addSeries(LW.CandlestickSeries, {
       upColor: '#2f8cff', downColor: '#f0464b', borderVisible: false, wickUpColor: '#2f8cff', wickDownColor: '#f0464b',
     });
@@ -174,8 +186,56 @@
     $('#dTfBar').innerHTML = TFS.map((tf, i) => `<button class="chip ${tf === S.chart.tf ? 'on' : ''}" data-tf="${tf}" title="Phím ${i + 1}">${tf}</button>`).join('');
     $('#dTfBar').addEventListener('click', (e) => { if (e.target.dataset.tf) setTf(e.target.dataset.tf); });
     $('#dLinesToggle').addEventListener('click', toggleLines);
+    $('#dChartReset').addEventListener('click', () => resetChartView(S.chart));
     $('#dLinesToggle').classList.toggle('on', LS.get('showLines', true));
     bindDrag(el);
+    D.tags = tagLayer(el.parentElement, S.chart);
+    el.parentElement.addEventListener('contextmenu', (e) => { e.preventDefault(); chartMenu(e); });
+  }
+
+  /* ------------------------------------------------------------ chart right-click menu */
+  function chartMenu(e) {
+    closeChartMenu();
+    const sym = S.chart.sym, t = S.ticks.get(sym);
+    const y = e.clientY - $('#dChart').getBoundingClientRect().top;
+    const raw = S.chart.series && S.chart.series.coordinateToPrice(y);
+    const px = raw !== null && raw > 0 ? Number(raw.toFixed(digits(sym))) : null;
+    const vol = f.volume.value.trim();
+    // pending orders that are valid at the clicked price (below the market: buy limit / sell stop, above: sell limit / buy stop)
+    const kinds = px === null || !t ? [] : px < t.bid ? ['buy-limit', 'sell-stop'] : px > t.ask ? ['sell-limit', 'buy-stop'] : [];
+    const items = [
+      { label: 'Đặt lại khung nhìn', key: 'Alt+R', run: () => resetChartView(S.chart) },
+      { label: LS.get('showLines', true) ? 'Ẩn lệnh trên biểu đồ' : 'Hiện lệnh trên biểu đồ', key: 'L', run: toggleLines },
+      ...(kinds.length ? [{ sep: true }] : []),
+      ...kinds.map((k) => {
+        const [side, type] = k.split('-');
+        return { label: `${pendLabel({ direction: side, order_type: type })} ${vol} @ ${fmtP(sym, px)}`, cls: side, run: () => { f.kind.value = k; f.kind.dispatchEvent(new Event('change')); setPendPrice(px); } };
+      }),
+    ];
+    const m = document.createElement('div');
+    m.className = 'ctx-menu';
+    m.id = 'dCtx';
+    m.innerHTML = items.map((it, i) => (it.sep ? '<hr>' : `<button data-i="${i}" class="${it.cls || ''}"><span>${esc(it.label)}</span>${it.key ? `<kbd>${esc(it.key)}</kbd>` : ''}</button>`)).join('');
+    document.body.appendChild(m);
+    const w = m.offsetWidth, h = m.offsetHeight;
+    m.style.left = `${Math.min(e.clientX, innerWidth - w - 4)}px`;
+    m.style.top = `${Math.min(e.clientY, innerHeight - h - 4)}px`;
+    m.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    m.addEventListener('click', (ev) => {
+      const b = ev.target.closest('button[data-i]');
+      if (!b) return;
+      closeChartMenu();
+      items[Number(b.dataset.i)].run();
+    });
+    setTimeout(() => {
+      window.addEventListener('mousedown', closeChartMenu, { once: true });
+      window.addEventListener('blur', closeChartMenu, { once: true });
+      window.addEventListener('wheel', closeChartMenu, { once: true });
+    });
+  }
+  function closeChartMenu() {
+    const m = $('#dCtx');
+    if (m) m.remove();
   }
 
   function setTf(tf) {
@@ -252,44 +312,71 @@
     if (!ser) return;
     for (const l of D.lines) ser.removePriceLine(l.line);
     D.lines = [];
-    if (!LS.get('showLines', true)) return;
-    const add = (kind, ref, price, color, title, style = 2) => {
-      if (price === undefined || price === null || price === '' || !(Number(price) > 0)) return;
-      const line = ser.createPriceLine({ price: Number(price), color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title });
-      D.lines.push({ line, kind, ref, price: Number(price) });
-    };
-    for (const p of S.positions.filter((x) => x.instrument === S.chart.sym)) {
-      add('entry', p, p.open_price, sideOf(p) === 'buy' ? '#2f8cff' : '#f0464b', `#${p.position_id} ${sideOf(p)} ${p.volume}`, 0);
-      const st = sltpOf(p);
-      add('sl', p, st.stop_loss_price, '#f0464b', `SL #${p.position_id}`);
-      add('tp', p, st.take_profit_price, '#2ecc71', `TP #${p.position_id}`);
+    const tags = [];
+    if (LS.get('showLines', true)) {
+      const cur = S.currency;
+      const SL_C = '#f5a623', TP_C = '#26a69a';
+      const add = (kind, ref, price, color, tag) => {
+        if (price === undefined || price === null || price === '' || !(Number(price) > 0)) return null;
+        // filled axis label for the entry, outlined-looking (dark bg + coloured text) for SL/TP/pending
+        const filled = kind === 'entry' || kind === 'pending';
+        const line = ser.createPriceLine({
+          price: Number(price), color, lineWidth: 1, lineStyle: 0, axisLabelVisible: true, title: '',
+          axisLabelColor: filled ? color : WTTheme.cssVar('--bg'), axisLabelTextColor: filled ? '#fff' : color,
+        });
+        const l = { line, kind, ref, price: Number(price) };
+        D.lines.push(l);
+        const at = () => (kind !== 'entry' && D.drag && D.drag.hit === l && D.drag.moved ? D.drag.price : l.price);
+        tags.push({ color, vol: ref.volume, price: at, ...tag(at, l), onDown: (e) => startDrag(l, e) });
+        if (kind === 'entry') {
+          // draft SL/TP tag that follows the mouse while dragging a new SL/TP out of the position
+          for (const [k, c] of [['sl', SL_C], ['tp', TP_C]]) {
+            const dp = () => {
+              const d = D.drag;
+              return d && d.hit === l && d.moved && (d.force || entryDragKind(ref, d.price)) === k ? d.price : NaN;
+            };
+            tags.push({ color: c, vol: ref.volume, price: dp, text: () => money(pnlAt(ref, dp())) });
+          }
+        }
+        return l;
+      };
+      const money = (v) => (isNaN(v) ? '—' : `${v >= 0 ? '+' : ''}${fmtM(v)} ${cur}`);
+      const sign = (v) => (isNaN(v) ? '' : v >= 0 ? 'up' : 'down');
+      for (const p of S.positions.filter((x) => x.instrument === S.chart.sym)) {
+        const st = sltpOf(p);
+        const hasSl = Number(st.stop_loss_price) > 0, hasTp = Number(st.take_profit_price) > 0;
+        add('entry', p, p.open_price, sideOf(p) === 'buy' ? '#2f8cff' : '#f0464b', (at, l) => ({
+          fill: true, vol: `${sideOf(p) === 'sell' ? '-' : ''}${p.volume}`,
+          text: () => money(posPnl(p)), cls: () => sign(posPnl(p)), onClose: () => closePosition(p),
+          // drag these out of the position to set a missing TP / SL
+          ghosts: [
+            ...(hasTp ? [] : [{ label: 'TP', color: TP_C, title: 'Kéo để đặt Take Profit', onDown: (e) => startDrag(l, e, 'tp') }]),
+            ...(hasSl ? [] : [{ label: 'SL', color: SL_C, title: 'Kéo để đặt Stop Loss', onDown: (e) => startDrag(l, e, 'sl') }]),
+          ],
+        }));
+        add('sl', p, st.stop_loss_price, SL_C, (at) => ({
+          text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, null, undefined),
+        }));
+        add('tp', p, st.take_profit_price, TP_C, (at) => ({
+          text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, undefined, null),
+        }));
+      }
+      for (const o of pendingOrders().filter((x) => x.instrument === S.chart.sym)) {
+        add('pending', o, o.price, sideOf(o) === 'buy' ? '#2f8cff' : '#f0464b', () => ({
+          fill: true, vol: `${sideOf(o) === 'sell' ? '-' : ''}${o.volume}`,
+          text: () => pendLabel(o), onClose: () => cancelPending(o),
+        }));
+      }
     }
-    for (const o of pendingOrders().filter((x) => x.instrument === S.chart.sym)) {
-      add('pending', o, o.price, '#f5c542', `#${o.order_id} ${sideOf(o)} ${o.order_type || o.type} ${o.volume}`);
-    }
+    if (D.tags) D.tags.set(tags);
   }
 
-  // Money result if price reaches `px` for position p (in account currency).
-  function pnlAt(p, px) {
-    const c = S.conds.get(p.instrument);
-    if (!c) return NaN;
-    const open = Number(p.open_price);
-    const diff = sideOf(p) === 'buy' ? px - open : open - px;
-    return convert(diff * Number(p.volume) * Number(c.contract_size || 1), c.quote_currency, S.currency);
-  }
-
-  // For dragging from the entry line: which of SL/TP the new price means.
-  function entryDragKind(p, px) {
-    const open = Number(p.open_price);
-    return sideOf(p) === 'buy' ? (px < open ? 'sl' : 'tp') : (px > open ? 'sl' : 'tp');
-  }
-
-  function validSlTp(p, kind, px) {
-    const t = S.ticks.get(p.instrument);
-    if (!t) return true;
-    const buy = sideOf(p) === 'buy';
-    if (kind === 'sl') return buy ? px < t.bid : px > t.ask;
-    return buy ? px > t.bid : px < t.ask;
+  function startDrag(hit, e, force) {
+    e.stopPropagation();
+    e.preventDefault();
+    const y = e.clientY - $('#dChart').getBoundingClientRect().top;
+    S.chart.api.applyOptions({ handleScroll: false, handleScale: false });
+    D.drag = { hit, price: hit.price, startY: y, moved: false, temp: null, force };
   }
 
   function bindDrag(el) {
@@ -308,14 +395,10 @@
     };
     const yOf = (e) => e.clientY - el.getBoundingClientRect().top;
 
-    el.addEventListener('mousedown', (e) => {
+    el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const hit = hitTest(yOf(e));
-      if (!hit) return;
-      e.stopPropagation();
-      e.preventDefault();
-      S.chart.api.applyOptions({ handleScroll: false, handleScale: false });
-      D.drag = { hit, price: hit.price, startY: yOf(e), moved: false, temp: null };
+      if (hit) startDrag(hit, e);
     }, true);
 
     el.addEventListener('mousemove', (e) => {
@@ -323,7 +406,7 @@
       el.classList.toggle('drag-hover', !!hitTest(yOf(e)));
     });
 
-    window.addEventListener('mousemove', (e) => {
+    window.addEventListener('pointermove', (e) => {
       const d = D.drag;
       if (!d) return;
       const y = yOf(e);
@@ -336,9 +419,10 @@
       d.price = px;
       let label = '';
       if (d.hit.kind === 'entry') {
-        const p = d.hit.ref, kind = entryDragKind(p, px);
+        const p = d.hit.ref, kind = d.force || entryDragKind(p, px);
         if (!d.temp) d.temp = S.chart.series.createPriceLine({ price: px, color: '#f5c542', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '' });
-        d.temp.applyOptions({ price: px, title: kind.toUpperCase(), color: kind === 'sl' ? '#f0464b' : '#2ecc71' });
+        const c = kind === 'sl' ? '#f5a623' : '#26a69a';
+        d.temp.applyOptions({ price: px, title: '', color: c, axisLabelColor: WTTheme.cssVar('--bg'), axisLabelTextColor: c });
         label = `${kind.toUpperCase()} #${p.position_id} @ ${fmtP(sym, px)} → ${fmtM(pnlAt(p, px))} ${S.currency}`;
       } else {
         d.hit.line.applyOptions({ price: px });
@@ -347,13 +431,16 @@
         else label = `Giá đặt @ ${fmtP(sym, px)}`;
       }
       const tip = $('#dDragTip');
+      // SL/TP drags already show their result on the line tag
+      if (d.hit.kind === 'entry' || d.hit.kind === 'sl' || d.hit.kind === 'tp') { tip.classList.add('hidden'); return; }
       tip.textContent = label;
       tip.style.left = `${e.clientX - el.getBoundingClientRect().left + 14}px`;
       tip.style.top = `${y - 28}px`;
       tip.classList.remove('hidden');
     });
 
-    window.addEventListener('mouseup', () => { if (D.drag) endDrag(true); });
+    window.addEventListener('pointerup', () => { if (D.drag) endDrag(true); });
+    window.addEventListener('pointercancel', () => { if (D.drag) endDrag(false); });
   }
 
   async function endDrag(commit) {
@@ -367,7 +454,7 @@
     const { kind, ref } = d.hit;
     if (kind === 'preview') return setPendPrice(d.price);
     if (kind === 'pending') { await modifyPending(ref, { price: px }); return; }
-    const slKind = kind === 'entry' ? entryDragKind(ref, d.price) : kind;
+    const slKind = kind === 'entry' ? d.force || entryDragKind(ref, d.price) : kind;
     if (!validSlTp(ref, slKind, d.price)) {
       toast(`${slKind.toUpperCase()} không hợp lệ ở giá ${px} so với giá hiện tại`, 'err');
       drawLines();
@@ -417,8 +504,9 @@
     const ser = S.chart.series;
     if (ser) {
       if (D.pendLine) ser.removePriceLine(D.pendLine);
-      D.pendLine = ser.createPriceLine({ price: D.pendPrice, color: '#f5c542', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: 'ĐẶT' });
+      D.pendLine = ser.createPriceLine({ price: D.pendPrice, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
     }
+    previewTag();
     updateOrderPrices();
   }
   function clearPendPrice() {
@@ -426,6 +514,24 @@
     f.price.value = '';
     if (D.pendLine && S.chart.series) S.chart.series.removePriceLine(D.pendLine);
     D.pendLine = null;
+    previewTag();
+  }
+
+  // Tag for the order-entry preview line, same format as the order tags: [lot | Mua/Bán Giới hạn/Dừng | ×].
+  const PREVIEW_C = '#f5c542', PREVIEW_INK = '#131722';
+  function previewTag() {
+    if (!D.tags) return;
+    if (D.pendPrice === null || !D.pendLine) return D.tags.set([], 'preview');
+    const dragging = () => D.drag && D.drag.hit.kind === 'preview' && D.drag.moved;
+    D.tags.set([{
+      color: PREVIEW_C, ink: PREVIEW_INK, fill: true,
+      price: () => (dragging() ? D.drag.price : D.pendPrice),
+      vol: () => `${pendSide() === 'sell' ? '-' : ''}${f.volume.value.trim()}`,
+      text: () => pendLabel({ direction: pendSide(), order_type: pendType() }),
+      cls: () => (pendValid() ? '' : 'down'), // red text: price not valid for this order type right now
+      onClose: () => { f.kind.value = 'market'; f.kind.dispatchEvent(new Event('change')); },
+      onDown: (e) => startDrag({ line: D.pendLine, kind: 'preview', price: D.pendPrice }, e),
+    }], 'preview');
   }
 
   // Which side is allowed for the current pending kind + price.
@@ -484,9 +590,25 @@
   function renderAllTables() {
     renderPositions();
     renderOrders();
-    $('#dPosCount').textContent = S.positions.length ? `(${S.positions.length})` : '';
-    const n = pendingOrders().length;
-    $('#dOrdCount').textContent = n ? `(${n})` : '';
+    // "(shown/total)" while filtering by symbol, "(total)" otherwise
+    const count = (list) => {
+      const shown = list.filter(ofChart).length;
+      return !list.length ? '' : D.onlySym && shown !== list.length ? `(${shown}/${list.length})` : `(${list.length})`;
+    };
+    $('#dPosCount').textContent = count(S.positions);
+    $('#dOrdCount').textContent = count(pendingOrders());
+  }
+
+  $('#dOnlySym').checked = D.onlySym;
+  $('#dOnlySym').addEventListener('change', (e) => {
+    D.onlySym = e.target.checked;
+    LS.set('dOnlySym', D.onlySym);
+    refilterTables();
+  });
+  function refilterTables() {
+    D.posKey = ''; D.ordKey = '';
+    renderAllTables();
+    renderHistory();
   }
 
   function sortedPositions() {
@@ -497,7 +619,7 @@
       if (key === 'volume' || key === 'open_price') return Number(p[key]);
       return p[key] || '';
     };
-    return [...S.positions].sort((a, b) => (val(a) > val(b) ? 1 : val(a) < val(b) ? -1 : 0) * dir);
+    return S.positions.filter(ofChart).sort((a, b) => (val(a) > val(b) ? 1 : val(a) < val(b) ? -1 : 0) * dir);
   }
 
   $('#dPosTable thead').addEventListener('click', (e) => {
@@ -510,6 +632,9 @@
   });
 
   // Full rebuild only when the set/SLTP changes (keeps typed partial-close volumes); prices update live.
+  // small × inside an SL / TP cell that removes it
+  const rmBtn = (k) => `<button class="rmx" data-rm-sltp="${k}" title="Xoá ${k.toUpperCase()}">×</button>`;
+
   function renderPositions() {
     const list = sortedPositions();
     const key = JSON.stringify([D.sort, list.map((p) => { const s = sltpOf(p); return [p.position_id, p.volume, s.stop_loss_price, s.take_profit_price, p.swap]; })]);
@@ -522,8 +647,8 @@
         <td><a href="#" data-sym="${esc(sym)}">${esc(sym)}</a></td><td class="muted">${esc(p.position_id)}</td>
         <td class="side ${sideOf(p)}">${sideOf(p)}</td><td class="num">${esc(p.volume)}</td>
         <td class="num">${fmtP(sym, p.open_price)}</td><td class="num" data-f="cur">—</td>
-        <td class="num edit" data-edit="sl" title="Click để sửa">${s.stop_loss_price ? fmtP(sym, s.stop_loss_price) : '—'}</td>
-        <td class="num edit" data-edit="tp" title="Click để sửa">${s.take_profit_price ? fmtP(sym, s.take_profit_price) : '—'}</td>
+        <td class="num edit" data-edit="sl" title="Click để sửa">${s.stop_loss_price ? fmtP(sym, s.stop_loss_price) + rmBtn('sl') : '—'}</td>
+        <td class="num edit" data-edit="tp" title="Click để sửa">${s.take_profit_price ? fmtP(sym, s.take_profit_price) + rmBtn('tp') : '—'}</td>
         <td class="muted">${fmtT(p.create_time)}</td><td class="num">${esc(p.swap || '0')}</td>
         <td class="num" data-f="pnl">—</td>
         <td><div class="act">
@@ -531,7 +656,7 @@
           <input data-cvol value="${esc(p.volume)}" title="Khối lượng đóng">
           <button data-act="close" class="x" title="Đóng lệnh">Đóng</button>
         </div></td></tr>`;
-    }).join('') : '<tr><td colspan="12" class="muted" style="text-align:center;padding:18px">Không có lệnh mở</td></tr>';
+    }).join('') : `<tr><td colspan="12" class="muted" style="text-align:center;padding:18px">${emptyMsg('lệnh mở')}</td></tr>`;
     updatePositionsLive();
   }
 
@@ -557,6 +682,13 @@
     if (!tr) return;
     const p = S.positions.find((x) => String(x.position_id) === tr.dataset.id);
     if (!p) return;
+    const rm = e.target.closest('[data-rm-sltp]');
+    if (rm) {
+      rm.disabled = true;
+      if (rm.dataset.rmSltp === 'sl') await setPositionSlTp(p, null, undefined);
+      else await setPositionSlTp(p, undefined, null);
+      return;
+    }
     const ed = e.target.closest('[data-edit]');
     if (ed) return editSlTp(p);
     const btn = e.target.closest('[data-act]');
@@ -585,7 +717,7 @@
   }
 
   function renderOrders() {
-    const list = pendingOrders();
+    const list = pendingOrders().filter(ofChart);
     const key = JSON.stringify(list.map((o) => [o.order_id, o.price, o.stop_loss_price, o.take_profit_price, o.volume]));
     if (key === D.ordKey) return updateOrdersLive();
     D.ordKey = key;
@@ -595,10 +727,10 @@
         <td><a href="#" data-sym="${esc(sym)}">${esc(sym)}</a></td><td class="muted">${esc(o.order_id)}</td>
         <td class="side ${sideOf(o)}">${sideOf(o)} ${esc(o.order_type || o.type)}</td><td class="num">${esc(o.volume)}</td>
         <td class="num edit" data-edit>${fmtP(sym, o.price)}</td><td class="num" data-f="cur">—</td>
-        <td class="num">${o.stop_loss_price ? fmtP(sym, o.stop_loss_price) : '—'}</td><td class="num">${o.take_profit_price ? fmtP(sym, o.take_profit_price) : '—'}</td>
+        <td class="num">${o.stop_loss_price ? fmtP(sym, o.stop_loss_price) + rmBtn('sl') : '—'}</td><td class="num">${o.take_profit_price ? fmtP(sym, o.take_profit_price) + rmBtn('tp') : '—'}</td>
         <td class="muted">${fmtT(o.create_time)}</td>
         <td><div class="act"><button data-act="edit">Sửa</button><button data-act="cancel" class="x">Huỷ</button></div></td></tr>`;
-    }).join('') : '<tr><td colspan="10" class="muted" style="text-align:center;padding:18px">Không có lệnh chờ</td></tr>';
+    }).join('') : `<tr><td colspan="10" class="muted" style="text-align:center;padding:18px">${emptyMsg('lệnh chờ')}</td></tr>`;
     updateOrdersLive();
   }
 
@@ -617,6 +749,12 @@
     if (!tr) return;
     const o = S.orders.find((x) => String(x.order_id) === tr.dataset.oid);
     if (!o) return;
+    const rm = e.target.closest('[data-rm-sltp]');
+    if (rm) {
+      rm.disabled = true;
+      await modifyPending(o, rm.dataset.rmSltp === 'sl' ? { stop_loss_price: null } : { take_profit_price: null });
+      return;
+    }
     const btn = e.target.closest('[data-act]');
     if (e.target.closest('[data-edit]') || (btn && btn.dataset.act === 'edit')) return editPending(o);
     if (btn && btn.dataset.act === 'cancel') { btn.disabled = true; await cancelPending(o); btn.disabled = false; }
@@ -720,7 +858,7 @@
   }
 
   function renderHistory() {
-    const deals = S.hist.items.map((x) => x.deal || x).slice().reverse();
+    const deals = S.hist.items.map((x) => x.deal || x).filter(ofChart).slice().reverse();
     let profit = 0, deposit = 0, n = 0;
     for (const d of deals) {
       const a = Number(d.profit && d.profit.amount) || 0;
@@ -734,7 +872,7 @@
       return `<tr><td class="muted">${fmtT(d.create_time)}</td><td>${esc(d.instrument || '')}</td><td class="muted">${esc(d.deal_id)}</td><td class="muted">${esc(d.position_id || '')}</td>
         <td>${esc(d.type)}</td><td class="side ${sideOf(d)}">${sideOf(d)}</td><td class="num">${esc(d.volume ?? '')}</td>
         <td class="num">${d.price ? fmtP(d.instrument, d.price) : ''}</td><td class="num ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined && d.type !== 'open' ? fmtM(a) : ''}</td></tr>`;
-    }).join('') : '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">Không có giao dịch</td></tr>';
+    }).join('') : `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">${emptyMsg('giao dịch')}</td></tr>`;
     $('#dHistMore').classList.toggle('hidden', !S.hist.cursor);
   }
 
@@ -778,11 +916,13 @@
   document.addEventListener('keydown', (e) => {
     if ($('#app').classList.contains('hidden')) return;
     if (e.key === 'Escape') {
+      if ($('#dCtx')) return closeChartMenu();
       if (D.drag) return endDrag(false);
       if (modalOpen()) return closeModal();
       if (isPendingKind()) { f.kind.value = 'market'; f.kind.dispatchEvent(new Event('change')); }
       return;
     }
+    if (e.altKey && e.code === 'KeyR') { e.preventDefault(); resetChartView(S.chart); return; }
     const tag = (e.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || modalOpen() || e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.shiftKey && (e.key === 'B' || e.key === 'b')) { e.preventDefault(); submitOrder(isPendingKind() ? pendSide() : 'buy'); return; }

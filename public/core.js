@@ -31,7 +31,7 @@
     ws: null,
     wsRetry: 0,
     upstream: null,
-    hist: { days: 7, cursor: null, items: [] },
+    hist: { days: 1, cursor: null, items: [] },
     ct: { mode: LS.get('ctMode', 'market'), price: null, line: null }, // chart trade bar
   };
 
@@ -528,6 +528,106 @@
     return (Math.floor(now / 1000 / sec) + 1) * sec * 1000; // UTC-aligned intraday & D1
   }
 
+  // Back to the default view: default zoom, latest bar at the right edge, price scale auto-fitted.
+  function resetChartView(ch) {
+    if (!ch.api) return;
+    ch.api.timeScale().resetTimeScale();
+    ch.api.priceScale('right').applyOptions({ autoScale: true });
+    ch.api.timeScale().scrollToRealTime();
+  }
+
+  /* ------------------------------------------------------------ SL/TP helpers (chart drag, both UIs) */
+  // Money result if price reaches `px` for position p (in account currency).
+  function pnlAt(p, px) {
+    const c = S.conds.get(p.instrument);
+    if (!c) return NaN;
+    const open = Number(p.open_price);
+    const diff = sideOf(p) === 'buy' ? px - open : open - px;
+    return convert(diff * Number(p.volume) * Number(c.contract_size || 1), c.quote_currency, S.currency);
+  }
+  // Dragging out of the entry line: which of SL/TP the new price means.
+  function entryDragKind(p, px) {
+    const open = Number(p.open_price);
+    return sideOf(p) === 'buy' ? (px < open ? 'sl' : 'tp') : (px > open ? 'sl' : 'tp');
+  }
+  function validSlTp(p, kind, px) {
+    const t = S.ticks.get(p.instrument);
+    if (!t) return true;
+    const buy = sideOf(p) === 'buy';
+    if (kind === 'sl') return buy ? px < t.bid : px > t.ask;
+    return buy ? px > t.bid : px < t.ask;
+  }
+
+  /* ------------------------------------------------------------ order-line tags */
+  // TradingView-style labels on chart lines: [volume | text | ×], right-aligned next to the price scale.
+  // items: [{ price: () => number, color, vol: string | () => string, text: () => string, cls: () => string,
+  //           fill, ink (text colour on the filled volume box), ghosts, onClose, onDown }]
+  // set(list, group): each group (e.g. order lines, order-entry preview) is replaced independently.
+  const PEND_LABEL = { buy: { limit: 'Mua Giới hạn', stop: 'Mua Dừng' }, sell: { limit: 'Bán Giới hạn', stop: 'Bán Dừng' } };
+  const pendLabel = (o) => {
+    const t = String(o.order_type || o.type || '').toLowerCase().replace(/^.*_/, '');
+    return (PEND_LABEL[sideOf(o)] || {})[t] || `${sideOf(o)} ${t}`;
+  };
+  function tagLayer(wrap, chart) {
+    const box = document.createElement('div');
+    box.className = 'line-tags';
+    wrap.appendChild(box);
+    let items = [];
+    const groups = {};
+    function set(list, group = 'main') {
+      groups[group] = list;
+      box.textContent = '';
+      items = Object.values(groups).flat().map((it) => {
+        // row = [ghost buttons (TP/SL not set yet)] [tag: volume | text | ×]
+        const el = document.createElement('div');
+        el.className = 'lrow';
+        el.style.setProperty('--c', it.color);
+        if (it.ink) el.style.setProperty('--ink', it.ink);
+        el.innerHTML = (it.ghosts || []).map((g, i) => `<button class="gh" data-g="${i}" style="--g:${g.color}" title="${esc(g.title || '')}">${esc(g.label)}</button>`).join('')
+          + `<div class="ltag${it.fill ? ' fill' : ''}${it.onDown ? ' drag' : ''}"><span class="v">${typeof it.vol === 'function' ? '' : esc(it.vol)}</span><span class="t"></span>${it.onClose ? '<button class="x" title="Đóng / huỷ">×</button>' : ''}</div>`;
+        const tag = el.querySelector('.ltag');
+        if (it.onClose) el.querySelector('.x').addEventListener('click', (e) => { e.stopPropagation(); it.onClose(); });
+        if (it.onDown) tag.addEventListener('pointerdown', (e) => { if (e.button === 0 && !e.target.closest('.x')) it.onDown(e); });
+        el.querySelectorAll('.gh').forEach((b) => {
+          const g = it.ghosts[Number(b.dataset.g)];
+          if (g.onDown) b.addEventListener('pointerdown', (e) => { if (e.button === 0) g.onDown(e); });
+          if (g.onClick) b.addEventListener('click', (e) => { e.stopPropagation(); g.onClick(); });
+        });
+        box.appendChild(el);
+        return { ...it, el, tEl: el.querySelector('.t'), vEl: el.querySelector('.v'), txt: null, vt: null, cl: null, y: null };
+      });
+      update();
+    }
+    function update() {
+      if (!items.length || !chart.series) return;
+      const psw = chart.api.priceScale('right').width();
+      box.style.right = `${psw}px`;
+      const h = wrap.clientHeight - 28; // leave the time axis free
+      const shown = [];
+      for (const it of items) {
+        const px = it.price();
+        const y = px > 0 ? chart.series.priceToCoordinate(px) : null;
+        const vis = y !== null && y >= 0 && y <= h;
+        it.el.style.display = vis ? '' : 'none';
+        if (!vis) continue;
+        const txt = it.text(), cl = it.cls ? it.cls() : '';
+        if (txt !== it.txt) { it.tEl.textContent = txt; it.txt = txt; }
+        if (cl !== it.cl) { it.tEl.className = `t ${cl}`; it.cl = cl; }
+        if (typeof it.vol === 'function') { const vt = it.vol(); if (vt !== it.vt) { it.vEl.textContent = vt; it.vt = vt; } }
+        if (!it.h) it.h = it.el.offsetHeight;
+        it.y = y;
+        shown.push(it);
+      }
+      // TradingView style: all tags share the same right edge and overlap; hover brings one to the front
+      for (const it of shown) {
+        const tf = `translate(-8px, ${Math.round(it.y - (it.h || 20) / 2)}px)`;
+        if (it.tf !== tf) { it.el.style.transform = tf; it.tf = tf; }
+      }
+    }
+    (function loop() { update(); requestAnimationFrame(loop); })();
+    return { set, update };
+  }
+
   window.WT = {
     $, $$, esc, TFS, TF_SEC, TZ, LS, S, hooks,
     api, toast, digits, fmtP, fmtM, fmtT, fmtDur, sideOf, priceHtml, cond,
@@ -536,5 +636,6 @@
     watchOp, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
     bulkClose, bulkBe, bulkRun,
     toBar, dedupe, loadCandles, applyTickToBars, nextCloseMs,
+    tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
   };
 })();

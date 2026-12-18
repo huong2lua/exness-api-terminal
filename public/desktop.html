@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#0f1115">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <title>WebTrader – Desktop</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/desktop.css">
 </head>
@@ -54,7 +55,10 @@
       <div id="dPnl" class="d-pnl"></div>
       <div class="d-head-right">
         <span id="connDot" class="dot" title="Kết nối"></span>
-        <span class="muted tiny" title="Phím tắt">⌨ Shift+B / Shift+S · 1–9 khung TG · ↑↓ lot · Esc</span>
+        <span class="muted tiny d-keys" title="Phím tắt: Shift+B mua · Shift+S bán · 1–9 đổi khung thời gian · ↑↓ đổi lot · L ẩn/hiện lệnh · Alt+R reset chart · Esc huỷ">⌨ Phím tắt</span>
+        <select id="dTheme" class="d-theme" title="Giao diện">
+          <option value="system">🖥 Theo hệ thống</option><option value="light">☀️ Sáng</option><option value="dark">🌙 Tối</option>
+        </select>
         <a class="chip" href="/">📱 Bản điện thoại</a>
         <button id="dLogout" class="chip">Đăng xuất</button>
       </div>
@@ -80,6 +84,7 @@
           <button id="dChartSym" class="chip strong">—</button>
           <div id="dTfBar" class="tfbar"></div>
           <button id="dLinesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ (phím L)">Lệnh</button>
+          <button id="dChartReset" class="chip" title="Đặt lại khung nhìn biểu đồ (Alt+R)">⟲ Reset</button>
         </div>
         <div class="chart-ohlc" id="dOhlc"></div>
         <div class="chart-wrap">
@@ -128,6 +133,7 @@
           <button data-tab="pos" class="on">Lệnh mở <span id="dPosCount"></span></button>
           <button data-tab="ord">Lệnh chờ <span id="dOrdCount"></span></button>
           <button data-tab="hist">Lịch sử</button>
+          <label class="d-only" title="Chỉ hiện lệnh / lịch sử của symbol đang mở trên chart"><input type="checkbox" id="dOnlySym"> Chỉ symbol đang xem</label>
           <div class="d-bulk" id="dBulkBar">
             <button class="chip" data-bulk="be">BE hàng loạt</button>
             <button class="chip" data-bulk="profit">Đóng lệnh lãi</button>
@@ -139,26 +145,26 @@
             <button class="chip danger" data-bulk="all">Đóng tất cả</button>
           </div>
           <div class="d-hist-range hidden" id="dHistRange">
-            <button class="chip" data-d="1">Hôm nay</button><button class="chip on" data-d="7">7 ngày</button><button class="chip" data-d="30">30 ngày</button>
+            <button class="chip on" data-d="1">Hôm nay</button><button class="chip" data-d="7">7 ngày</button><button class="chip" data-d="30">30 ngày</button>
           </div>
         </div>
         <div class="d-tabbody">
           <table class="d-table d-grid" id="dPosTable">
             <thead><tr>
-              <th data-sort="instrument">Symbol</th><th data-sort="position_id">#</th><th data-sort="side">Loại</th><th data-sort="volume">Lot</th>
-              <th data-sort="open_price">Giá vào</th><th>Giá hiện tại</th><th>SL</th><th>TP</th><th data-sort="create_time">Thời gian</th>
-              <th>Swap</th><th data-sort="pnl">Lãi/lỗ</th><th></th>
+              <th data-sort="instrument">Symbol</th><th data-sort="position_id">#</th><th data-sort="side">Loại</th><th data-sort="volume" class="num">Lot</th>
+              <th data-sort="open_price" class="num">Giá vào</th><th class="num">Giá hiện tại</th><th class="num">SL</th><th class="num">TP</th><th data-sort="create_time">Thời gian</th>
+              <th class="num">Swap</th><th data-sort="pnl" class="num">Lãi/lỗ</th><th></th>
             </tr></thead>
             <tbody id="dPosBody"></tbody>
           </table>
           <table class="d-table d-grid hidden" id="dOrdTable">
-            <thead><tr><th>Symbol</th><th>#</th><th>Loại</th><th>Lot</th><th>Giá đặt</th><th>Giá hiện tại</th><th>SL</th><th>TP</th><th>Thời gian</th><th></th></tr></thead>
+            <thead><tr><th>Symbol</th><th>#</th><th>Loại</th><th class="num">Lot</th><th class="num">Giá đặt</th><th class="num">Giá hiện tại</th><th class="num">SL</th><th class="num">TP</th><th>Thời gian</th><th></th></tr></thead>
             <tbody id="dOrdBody"></tbody>
           </table>
           <div id="dHist" class="hidden">
             <div class="d-hist-sum" id="dHistSum"></div>
             <table class="d-table d-grid">
-              <thead><tr><th>Thời gian</th><th>Symbol</th><th>#Deal</th><th>#Lệnh</th><th>Loại</th><th>Hướng</th><th>Lot</th><th>Giá</th><th>Lãi/lỗ</th></tr></thead>
+              <thead><tr><th>Thời gian</th><th>Symbol</th><th>#Deal</th><th>#Lệnh</th><th>Loại</th><th>Hướng</th><th class="num">Lot</th><th class="num">Giá</th><th class="num">Lãi/lỗ</th></tr></thead>
               <tbody id="dHistBody"></tbody>
             </table>
             <button id="dHistMore" class="btn ghost hidden">Tải thêm</button>

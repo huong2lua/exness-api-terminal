@@ -7,6 +7,7 @@
     logout, resubscribe, refreshSnapshot,
     posPnl, floatingPnl, sltpOf, beCandidates,
     watchOp, sendMarket, toBar, dedupe, nextCloseMs: coreNextClose,
+    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
   } = window.WT;
 
   /* ------------------------------------------------------------ core hooks */
@@ -142,13 +143,12 @@
       const LW = window.LightweightCharts;
       const chart = LW.createChart(el, {
         autoSize: true,
-        layout: { background: { color: '#0f1115' }, textColor: '#8b93a1', fontSize: 11, attributionLogo: true },
-        grid: { vertLines: { color: '#1b1f27' }, horzLines: { color: '#1b1f27' } },
-        rightPriceScale: { borderColor: '#2a2f3a' },
-        timeScale: { borderColor: '#2a2f3a', timeVisible: true, secondsVisible: false, rightOffset: 6 },
+        layout: { fontSize: 11, attributionLogo: true },
+        timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 6 },
         crosshair: { mode: LW.CrosshairMode.Normal },
         handleScale: { axisPressedMouseMove: true, pinch: true },
       });
+      chart.applyOptions(WTTheme.chartOptions());
       const series = chart.addSeries(LW.CandlestickSeries, {
         upColor: '#2f8cff', downColor: '#f0464b', borderVisible: false, wickUpColor: '#2f8cff', wickDownColor: '#f0464b',
       });
@@ -179,6 +179,7 @@
       chart.timeScale().subscribeVisibleLogicalRangeChange(() => requestAnimationFrame(updateCountdown));
       new ResizeObserver(() => requestAnimationFrame(updateCountdown)).observe($('#chart'));
       setInterval(updateCountdown, 1000);
+      $('#chartReset').addEventListener('click', () => resetChartView(S.chart));
       // B/S toggle
       $('#tradeToggle').addEventListener('click', () => { LS.set('showTrade', !LS.get('showTrade', true)); applyTradeToggle(); });
       applyTradeToggle();
@@ -314,8 +315,9 @@
     const ser = S.chart.series;
     if (ser) {
       if (S.ct.line) ser.removePriceLine(S.ct.line);
-      S.ct.line = ser.createPriceLine({ price: S.ct.price, color: '#f5c542', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: 'LIMIT' });
+      S.ct.line = ser.createPriceLine({ price: S.ct.price, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
     }
+    previewTag();
     updateChartTradeBar();
   }
 
@@ -324,6 +326,29 @@
     $('#ctPrice').value = '';
     if (S.ct.line && S.chart.series) S.chart.series.removePriceLine(S.ct.line);
     S.ct.line = null;
+    previewTag();
+  }
+
+  // Tag for the limit preview line, same format as the order tags: [lot | Mua/Bán Giới hạn | ×].
+  const PREVIEW_C = '#f5c542', PREVIEW_INK = '#131722';
+  function chartTags() {
+    if (!S.chart.tags && S.chart.series) S.chart.tags = tagLayer($('#chart').parentElement, S.chart);
+    return S.chart.tags;
+  }
+  function previewTag() {
+    const tags = chartTags();
+    if (!tags) return;
+    if (S.ct.price === null || !S.ct.line) return tags.set([], 'preview');
+    // which limit this price makes: below ask = buy limit, above bid = sell limit
+    const side = () => { const v = limitValidity(); return v.buy && !v.sell ? 'buy' : v.sell && !v.buy ? 'sell' : ''; };
+    tags.set([{
+      color: PREVIEW_C, ink: PREVIEW_INK, fill: true,
+      price: () => (M.drag && M.drag.hit.kind === 'preview' && M.drag.moved ? M.drag.price : S.ct.price),
+      vol: () => `${side() === 'sell' ? '-' : ''}${$('#chartVol').value.trim()}`,
+      onDown: (e) => startDrag({ line: S.ct.line, kind: 'preview', price: S.ct.price }, e),
+      text: () => (side() ? pendLabel({ direction: side(), order_type: 'limit' }) : 'Giới hạn'),
+      onClose: () => setCtMode('market'),
+    }], 'preview');
   }
 
   // Buy limit must be below ask, sell limit above bid.
@@ -353,25 +378,124 @@
     }
   }
 
+  /* ---- order lines on the chart: tags you drag (touch or mouse) to change SL/TP/prices ---- */
+  const SL_C = '#f5a623', TP_C = '#26a69a';
+  const M = { drag: null };
+  const isDragging = (l) => M.drag && M.drag.hit === l && M.drag.moved;
+
   function drawPositionLines() {
     const ch = S.chart;
     if (!ch.series) return;
     for (const l of ch.lines) ch.series.removePriceLine(l);
     ch.lines = [];
-    if (!LS.get('showLines', true)) return;
-    const add = (price, color, title, style = 2) => {
-      if (price === undefined || price === null || price === '') return;
-      ch.lines.push(ch.series.createPriceLine({ price: Number(price), color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title }));
-    };
-    for (const p of S.positions.filter((x) => x.instrument === ch.sym)) {
-      add(p.open_price, sideOf(p) === 'buy' ? '#2f8cff' : '#f0464b', `${sideOf(p)} ${p.volume}`, 0);
-      const sl = sltpOf(p);
-      add(sl.stop_loss_price, '#f0464b', 'SL');
-      add(sl.take_profit_price, '#2ecc71', 'TP');
+    chartTags();
+    const tags = [];
+    if (LS.get('showLines', true)) {
+      const money = (v) => (isNaN(v) ? '—' : `${v >= 0 ? '+' : ''}${fmtM(v)}`);
+      const sign = (v) => (isNaN(v) ? '' : v >= 0 ? 'up' : 'down');
+      const add = (kind, ref, price, color, tag) => {
+        if (price === undefined || price === null || price === '' || !(Number(price) > 0)) return;
+        const filled = kind === 'entry' || kind === 'pending';
+        const line = ch.series.createPriceLine({
+          price: Number(price), color, lineWidth: 1, lineStyle: 0, axisLabelVisible: true, title: '',
+          axisLabelColor: filled ? color : WTTheme.cssVar('--bg'), axisLabelTextColor: filled ? '#fff' : color,
+        });
+        ch.lines.push(line);
+        const l = { line, kind, ref, price: Number(price) };
+        const at = () => (kind !== 'entry' && isDragging(l) ? M.drag.price : l.price);
+        tags.push({ color, vol: ref.volume, price: at, ...tag(at, l), onDown: (e) => startDrag(l, e) });
+        if (kind === 'entry') {
+          // draft SL/TP tag that follows the finger while dragging a new SL/TP out of the position
+          for (const [k, c] of [['sl', SL_C], ['tp', TP_C]]) {
+            const dp = () => (isDragging(l) && (M.drag.force || entryDragKind(ref, M.drag.price)) === k ? M.drag.price : NaN);
+            tags.push({ color: c, vol: ref.volume, price: dp, text: () => money(pnlAt(ref, dp())) });
+          }
+        }
+      };
+      for (const p of S.positions.filter((x) => x.instrument === ch.sym)) {
+        const st = sltpOf(p);
+        add('entry', p, p.open_price, sideOf(p) === 'buy' ? '#2f8cff' : '#f0464b', (at, l) => ({
+          fill: true, vol: `${sideOf(p) === 'sell' ? '-' : ''}${p.volume}`,
+          text: () => money(posPnl(p)), cls: () => sign(posPnl(p)),
+          // drag these out of the position to set a missing TP / SL (a tap opens the SL/TP sheet)
+          ghosts: [
+            ...(Number(st.take_profit_price) > 0 ? [] : [{ label: 'TP', color: TP_C, onDown: (e) => startDrag(l, e, 'tp') }]),
+            ...(Number(st.stop_loss_price) > 0 ? [] : [{ label: 'SL', color: SL_C, onDown: (e) => startDrag(l, e, 'sl') }]),
+          ],
+          onClose: () => { if (confirm(`Đóng lệnh #${p.position_id} ${sideOf(p).toUpperCase()} ${p.volume} ${p.instrument}?`)) closePosition(p); },
+        }));
+        add('sl', p, st.stop_loss_price, SL_C, (at) => ({ text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, null, undefined) }));
+        add('tp', p, st.take_profit_price, TP_C, (at) => ({ text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, undefined, null) }));
+      }
+      for (const o of pendingOrders().filter((x) => x.instrument === ch.sym)) {
+        add('pending', o, o.price, sideOf(o) === 'buy' ? '#2f8cff' : '#f0464b', () => ({
+          fill: true, vol: `${sideOf(o) === 'sell' ? '-' : ''}${o.volume}`,
+          text: () => pendLabel(o), onClose: () => { if (confirm(`Huỷ lệnh chờ #${o.order_id}?`)) cancelPending(o); },
+        }));
+      }
     }
-    for (const o of S.orders.filter((x) => x.instrument === ch.sym && x.order_type !== 'sltp' && x.type !== 'sltp')) {
-      add(o.price, '#f5c542', `${sideOf(o)} ${o.order_type || o.type} ${o.volume}`);
+    ch.tags.set(tags);
+  }
+
+  function startDrag(hit, e, force) {
+    e.preventDefault();
+    e.stopPropagation();
+    S.chart.api.applyOptions({ handleScroll: false, handleScale: false });
+    M.drag = { hit, price: hit.price, startY: e.clientY, moved: false, temp: null, force };
+  }
+
+  window.addEventListener('pointermove', (e) => {
+    const d = M.drag;
+    if (!d) return;
+    if (Math.abs(e.clientY - d.startY) > 4) d.moved = true;
+    if (!d.moved) return;
+    const y = e.clientY - $('#chart').getBoundingClientRect().top;
+    const raw = S.chart.series.coordinateToPrice(y);
+    if (raw === null || raw <= 0) return;
+    const px = Number(raw.toFixed(digits(S.chart.sym)));
+    d.price = px;
+    if (d.hit.kind === 'entry') {
+      const c = (d.force || entryDragKind(d.hit.ref, px)) === 'sl' ? SL_C : TP_C;
+      if (!d.temp) d.temp = S.chart.series.createPriceLine({ price: px, color: c, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '' });
+      d.temp.applyOptions({ price: px, color: c, axisLabelColor: WTTheme.cssVar('--bg'), axisLabelTextColor: c });
+    } else d.hit.line.applyOptions({ price: px });
+  });
+  window.addEventListener('pointerup', () => { if (M.drag) endDrag(true); });
+  window.addEventListener('pointercancel', () => { if (M.drag) endDrag(false); });
+
+  async function endDrag(commit) {
+    const d = M.drag;
+    M.drag = null;
+    S.chart.api.applyOptions({ handleScroll: true, handleScale: true });
+    if (d.temp) S.chart.series.removePriceLine(d.temp);
+    const { kind, ref } = d.hit;
+    if (!commit || !d.moved) {
+      drawPositionLines();
+      if (S.ct.price !== null) setLimitPrice(S.ct.price);
+      // a tap (no drag) on a position / SL / TP tag opens its SL/TP sheet
+      if (commit && (kind === 'entry' || kind === 'sl' || kind === 'tp')) {
+        // the browser fires a click right after the tap, where the sheet's backdrop now is: swallow it
+        const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+        window.addEventListener('click', eat, { capture: true, once: true });
+        setTimeout(() => window.removeEventListener('click', eat, { capture: true }), 400);
+        positionSheet(ref);
+      }
+      return;
     }
+    const px = fmtP(S.chart.sym, d.price);
+    if (kind === 'preview') return setLimitPrice(d.price);
+    if (kind === 'pending') {
+      try { const r = await api('PATCH', `/api/orders/${encodeURIComponent(ref.order_id)}`, { price: px }); toast(`Đã gửi sửa lệnh #${ref.order_id}`); watchOp(r); } catch (e) { toast(e.message, 'err'); drawPositionLines(); }
+      return;
+    }
+    const slKind = kind === 'entry' ? d.force || entryDragKind(ref, d.price) : kind;
+    if (!validSlTp(ref, slKind, d.price)) {
+      toast(`${slKind.toUpperCase()} không hợp lệ ở giá ${px} so với giá hiện tại`, 'err');
+      drawPositionLines();
+      return;
+    }
+    if (slKind === 'sl') await setPositionSlTp(ref, px, undefined);
+    else await setPositionSlTp(ref, undefined, px);
   }
 
   async function quickTrade(side) {
@@ -389,6 +513,16 @@
       watchOp(r);
     } catch (e) { toast(e.message, 'err'); } finally { updateChartTradeBar(); }
   }
+
+  /* ---- theme ---- */
+  const markTheme = () => $$('#themeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.t === WTTheme.mode()));
+  markTheme();
+  $('#themeSeg').addEventListener('click', (e) => { const t = e.target.dataset.t; if (t) { WTTheme.set(t); markTheme(); } });
+  window.addEventListener('wt-theme', () => {
+    if (!S.chart.api) return;
+    S.chart.api.applyOptions(WTTheme.chartOptions());
+    drawPositionLines();
+  });
 
   /* ---- bulk actions ---- */
   $('#bulkBtn').addEventListener('click', () => bulkMenu());

@@ -1,7 +1,7 @@
 /* Desktop layout – loaded after style.css (shares variables, login, toasts, buttons). */
 body.desktop { font-size: 13px; }
 body.desktop #app { max-width: none; margin: 0; border: 0; height: 100%; }
-body.desktop .toast { max-width: 420px; margin-left: auto; }
+body.desktop .toast { max-width: 420px; margin-right: auto; }
 body.desktop #toasts { top: 52px; }
 body.desktop input, body.desktop select, body.desktop textarea { font-size: 13px; padding: 7px 9px; border-radius: 7px; }
 body.desktop .btn { padding: 8px 12px; border-radius: 8px; }
@@ -35,10 +35,10 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-table th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 5px 8px; position: sticky; top: 0; background: var(--bg2); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none; }
 .d-table th[data-sort] { cursor: pointer; }
 .d-table th[data-sort]:hover { color: var(--text); }
-.d-table td { padding: 5px 8px; border-bottom: 1px solid #1b1f27; white-space: nowrap; }
-.d-table tr:hover td { background: #161a22; }
+.d-table td { padding: 5px 8px; border-bottom: 1px solid var(--row-line); white-space: nowrap; }
+.d-table tr:hover td { background: var(--row-hover); }
 .d-quotes td { cursor: pointer; }
-.d-quotes tr.sel td { background: #1a2333; }
+.d-quotes tr.sel td { background: var(--row-sel); }
 .d-quotes td:nth-child(2), .d-quotes td:nth-child(3) { font-weight: 600; text-align: right; }
 .d-quotes th:nth-child(2), .d-quotes th:nth-child(3), .d-quotes td:nth-child(4), .d-quotes th:nth-child(4) { text-align: right; }
 .d-quotes td:nth-child(4) { color: var(--muted); font-size: 11px; }
@@ -48,7 +48,7 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 
 .d-chart .chart-toolbar { flex: none; }
 .d-chart .chart-wrap { flex: 1; min-height: 0; }
-.drag-tip { position: absolute; z-index: 4; pointer-events: none; background: #2a2f3a; border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.drag-tip { position: absolute; z-index: 4; pointer-events: none; background: var(--tip-bg); color: var(--tip-text); border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .d-order { padding: 10px; display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--line); }
 .d-order label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
@@ -87,3 +87,32 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 
 .chart.drag-hover, .chart.drag-hover * { cursor: ns-resize !important; }
+/* Stable full-width columns: live cells (price, P/L) change width every tick. With the automatic
+   table layout that re-distributed every column and made SL/TP jump; the fixed layout spreads the
+   columns evenly across the width once and never re-flows on content changes. */
+.d-grid { table-layout: fixed; }
+.d-grid td, .d-grid th { overflow: hidden; text-overflow: ellipsis; }
+#dPosTable th:last-child { width: 170px; }
+#dOrdTable th:last-child { width: 90px; }
+.d-theme { width: auto; padding: 4px 8px; font-size: 12px; border-radius: 7px; background: var(--bg3); }
+.d-grid a[data-sym] { color: var(--text); text-decoration: none; font-weight: 600; }
+.d-grid a[data-sym]:hover { color: var(--up); }
+.d-keys { cursor: help; }
+
+/* chart right-click menu */
+.ctx-menu { position: fixed; z-index: 40; min-width: 230px; padding: 4px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35); font-size: 13px; }
+.ctx-menu button { display: flex; width: 100%; justify-content: space-between; gap: 16px; padding: 7px 10px; border-radius: 5px; text-align: left; white-space: nowrap; }
+.ctx-menu button:hover { background: var(--bg3); }
+.ctx-menu button.buy span { color: var(--buy); } .ctx-menu button.sell span { color: var(--sell); }
+.ctx-menu kbd { font: inherit; font-size: 11px; color: var(--muted); }
+.ctx-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+
+/* × inside SL / TP cells of the bottom tables */
+.d-grid .rmx { margin-left: 6px; padding: 0 5px; border-radius: 4px; color: var(--muted); font-size: 13px; line-height: 16px; vertical-align: 1px; }
+.d-grid .rmx:hover { background: var(--down); color: #fff; }
+.d-grid .rmx:disabled { opacity: .4; }
+
+.d-only { display: flex; align-items: center; gap: 5px; margin-left: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; }
+.d-only input { width: auto; margin: 0; accent-color: var(--up); }
+.d-only:has(input:checked) { color: var(--text); }

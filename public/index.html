@@ -12,6 +12,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-180.png">
   <title>WebTrader</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <script>
     // iOS home-screen web apps with a black-translucent status bar report a viewport that is
@@ -100,6 +101,7 @@
           <div id="tfBar" class="tfbar"></div>
           <button id="linesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ">Lệnh</button>
           <button id="tradeToggle" class="chip" title="Ẩn/hiện nút giao dịch">B/S</button>
+          <button id="chartReset" class="chip" title="Đặt lại khung nhìn biểu đồ">⟲</button>
         </div>
         <div class="chart-ohlc" id="chartOhlc"></div>
         <div class="chart-wrap">
@@ -139,7 +141,7 @@
       <!-- History -->
       <div id="view-history" class="view hidden">
         <div class="seg" id="histRange">
-          <button data-d="1">Hôm nay</button><button data-d="7" class="on">7 ngày</button><button data-d="30">30 ngày</button>
+          <button data-d="1" class="on">Hôm nay</button><button data-d="7">7 ngày</button><button data-d="30">30 ngày</button>
         </div>
         <div class="acct-summary" id="histSummary"></div>
         <ul id="dealList" class="list"></ul>
@@ -149,6 +151,10 @@
       <!-- Settings -->
       <div id="view-settings" class="view hidden">
         <div id="acctInfo" class="kv"></div>
+        <p class="muted tiny" style="margin:4px 14px 0">Giao diện</p>
+        <div class="seg" id="themeSeg">
+          <button data-t="system">Theo hệ thống</button><button data-t="light">Sáng</button><button data-t="dark">Tối</button>
+        </div>
         <a href="/web" class="btn ghost block" style="display:block;text-align:center;text-decoration:none;color:var(--text);margin:0 14px 10px;width:calc(100% - 28px)">🖥 Mở bản máy tính</a>
         <button id="logoutBtn" class="btn danger block">Đăng xuất</button>
         <p class="muted tiny center">Mẹo: Safari → Chia sẻ → “Thêm vào MH chính” để dùng như app.</p>
