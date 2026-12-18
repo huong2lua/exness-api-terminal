@@ -7,7 +7,7 @@
     logout, saveWatch, resubscribe,
     convert, posPnl, floatingPnl, accountSummary, sltpOf, pendingOrders, beCandidates,
     sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
+    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
   } = window.WT;
 
   const D = {
@@ -61,6 +61,16 @@
   hooks.account = () => { renderSummary(); renderHeaderPnl(); };
 
   $('#dLogout').addEventListener('click', logout);
+
+  /* ------------------------------------------------------------ quotes column show/hide */
+  function applyWatch() {
+    const show = LS.get('dShowWatch', true);
+    $('#dMain').classList.toggle('no-watch', !show);
+    $('#dWatchToggle').classList.toggle('on', show);
+  }
+  function toggleWatch() { LS.set('dShowWatch', !LS.get('dShowWatch', true)); applyWatch(); }
+  $('#dWatchToggle').addEventListener('click', toggleWatch);
+  applyWatch();
 
   /* ------------------------------------------------------------ theme */
   $('#dTheme').value = WTTheme.mode();
@@ -206,6 +216,7 @@
     const items = [
       { label: 'Đặt lại khung nhìn', key: 'Alt+R', run: () => resetChartView(S.chart) },
       { label: LS.get('showLines', true) ? 'Ẩn lệnh trên biểu đồ' : 'Hiện lệnh trên biểu đồ', key: 'L', run: toggleLines },
+      { label: getTagSide() === 'left' ? 'Nhãn lệnh: chuyển sang phải' : 'Nhãn lệnh: chuyển sang trái', run: () => setTagSide(getTagSide() === 'left' ? 'right' : 'left') },
       ...(kinds.length ? [{ sep: true }] : []),
       ...kinds.map((k) => {
         const [side, type] = k.split('-');
@@ -932,6 +943,7 @@
     if (e.key === 'ArrowUp') { e.preventDefault(); stepVolume(1); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); stepVolume(-1); return; }
     if (e.key === 'l' || e.key === 'L') toggleLines();
+    if (e.key === 'q' || e.key === 'Q') toggleWatch();
   });
 
   window.WT.boot();

@@ -55,7 +55,7 @@
       <div id="dPnl" class="d-pnl"></div>
       <div class="d-head-right">
         <span id="connDot" class="dot" title="Kết nối"></span>
-        <span class="muted tiny d-keys" title="Phím tắt: Shift+B mua · Shift+S bán · 1–9 đổi khung thời gian · ↑↓ đổi lot · L ẩn/hiện lệnh · Alt+R reset chart · Esc huỷ">⌨ Phím tắt</span>
+        <span class="muted tiny d-keys" title="Phím tắt: Shift+B mua · Shift+S bán · 1–9 đổi khung thời gian · ↑↓ đổi lot · L ẩn/hiện lệnh · Q ẩn/hiện báo giá · Alt+R reset chart · Esc huỷ">⌨ Phím tắt</span>
         <select id="dTheme" class="d-theme" title="Giao diện">
           <option value="system">🖥 Theo hệ thống</option><option value="light">☀️ Sáng</option><option value="dark">🌙 Tối</option>
         </select>
@@ -81,6 +81,7 @@
       <!-- chart -->
       <section class="d-chart">
         <div class="chart-toolbar">
+          <button id="dWatchToggle" class="chip" title="Ẩn/hiện cột Báo giá (phím Q)">☰</button>
           <button id="dChartSym" class="chip strong">—</button>
           <div id="dTfBar" class="tfbar"></div>
           <button id="dLinesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ (phím L)">Lệnh</button>

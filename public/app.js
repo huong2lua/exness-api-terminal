@@ -7,7 +7,7 @@
     logout, resubscribe, refreshSnapshot,
     posPnl, floatingPnl, sltpOf, beCandidates,
     watchOp, sendMarket, toBar, dedupe, nextCloseMs: coreNextClose,
-    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
+    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
   } = window.WT;
 
   /* ------------------------------------------------------------ core hooks */
@@ -523,6 +523,11 @@
     S.chart.api.applyOptions(WTTheme.chartOptions());
     drawPositionLines();
   });
+
+  /* ---- order-tag side ---- */
+  const markTagSide = () => $$('#tagSideSeg button').forEach((b) => b.classList.toggle('on', b.dataset.s === getTagSide()));
+  markTagSide();
+  $('#tagSideSeg').addEventListener('click', (e) => { const s = e.target.dataset.s; if (s) { setTagSide(s); markTagSide(); } });
 
   /* ---- bulk actions ---- */
   $('#bulkBtn').addEventListener('click', () => bulkMenu());

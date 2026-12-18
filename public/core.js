@@ -257,6 +257,19 @@
     if (prev) S.prevBid.set(t.instrument, prev.bid);
     S.ticks.set(t.instrument, t);
     hooks.tick(t);
+    updateTitle();
+  }
+
+  // Browser tab title like the Exness terminal: "XAU/USD Giá mua 3,659.762" for the chart's symbol.
+  const BASE_TITLE = document.title;
+  const pairName = (sym) => { const m = /^([A-Z]{3})([A-Z]{3})/.exec(sym || ''); return m ? `${m[1]}/${m[2]}` : sym; };
+  function updateTitle() {
+    const sym = S.chart.sym, t = sym && S.ticks.get(sym);
+    const d = digits(sym);
+    const title = t
+      ? `${pairName(sym)} Giá mua ${Number(t.bid).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`
+      : BASE_TITLE;
+    if (document.title !== title) document.title = title;
   }
 
   /* ------------------------------------------------------------ events */
@@ -568,6 +581,16 @@
     const t = String(o.order_type || o.type || '').toLowerCase().replace(/^.*_/, '');
     return (PEND_LABEL[sideOf(o)] || {})[t] || `${sideOf(o)} ${t}`;
   };
+  // Where the tags sit: 'right' (next to the price scale, default) or 'left' edge of the chart.
+  let tagSide = LS.get('tagSide', 'right') === 'left' ? 'left' : 'right';
+  const tagLayers = [];
+  const getTagSide = () => tagSide;
+  function setTagSide(side) {
+    tagSide = side === 'left' ? 'left' : 'right';
+    LS.set('tagSide', tagSide);
+    for (const l of tagLayers) l.update();
+  }
+
   function tagLayer(wrap, chart) {
     const box = document.createElement('div');
     box.className = 'line-tags';
@@ -602,6 +625,8 @@
       if (!items.length || !chart.series) return;
       const psw = chart.api.priceScale('right').width();
       box.style.right = `${psw}px`;
+      const left = tagSide === 'left';
+      box.classList.toggle('left', left);
       const h = wrap.clientHeight - 28; // leave the time axis free
       const shown = [];
       for (const it of items) {
@@ -620,12 +645,14 @@
       }
       // TradingView style: all tags share the same right edge and overlap; hover brings one to the front
       for (const it of shown) {
-        const tf = `translate(-8px, ${Math.round(it.y - (it.h || 20) / 2)}px)`;
+        const tf = `translate(${left ? 8 : -8}px, ${Math.round(it.y - (it.h || 20) / 2)}px)`;
         if (it.tf !== tf) { it.el.style.transform = tf; it.tf = tf; }
       }
     }
     (function loop() { update(); requestAnimationFrame(loop); })();
-    return { set, update };
+    const layer = { set, update };
+    tagLayers.push(layer);
+    return layer;
   }
 
   window.WT = {
@@ -636,6 +663,6 @@
     watchOp, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
     bulkClose, bulkBe, bulkRun,
     toBar, dedupe, loadCandles, applyTickToBars, nextCloseMs,
-    tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp,
+    tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
   };
 })();

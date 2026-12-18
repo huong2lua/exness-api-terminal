@@ -116,7 +116,7 @@ main { flex: 1; overflow: hidden; position: relative; }
 .chart-ohlc { font-size: 11px; color: var(--muted); padding: 4px 10px; height: 20px; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
 .chart { flex: 1; min-height: 200px; }
 .chart-wrap { flex: 1; position: relative; min-height: 200px; display: flex; }
-.chart-wrap .chart { flex: 1; }
+.chart-wrap .chart { flex: 1; min-width: 0; overflow: hidden; } /* lets the chart shrink when side panels reappear */
 .countdown { position: absolute; z-index: 3; pointer-events: none; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
   background: var(--tip-bg); color: var(--tip-text); border: 1px solid var(--line); padding: 1px 5px; border-radius: 3px; transform: translateY(2px); }
 .chart-trade { padding: 6px 10px 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
@@ -201,6 +201,8 @@ html { background: var(--bg2); }
 
 /* order-line tags on the chart (TradingView style): [TP][SL] [volume | text | ×] */
 .line-tags { position: absolute; top: 0; left: 0; right: 0; height: 0; z-index: 3; pointer-events: none; }
+/* tags on the left edge: anchor rows to the left, tag first then the TP/SL ghost buttons */
+.line-tags.left .lrow { right: auto; left: 0; flex-direction: row-reverse; }
 .lrow { position: absolute; right: 0; top: 0; display: flex; align-items: center; gap: 4px; height: 20px; pointer-events: none;
   font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; user-select: none; }
 .ltag { display: flex; align-items: stretch; height: 20px; pointer-events: auto; box-sizing: border-box; line-height: 18px;

@@ -21,6 +21,8 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
   grid-template-rows: 1fr 5px var(--bottom);
   grid-template-areas: "watch chart side" "split split split" "bottom bottom bottom";
 }
+.d-main.no-watch { --left: 0px; }
+.d-main.no-watch .d-watch { display: none; }
 .d-watch { grid-area: watch; border-right: 1px solid var(--line); overflow-y: auto; min-height: 0; }
 .d-chart { grid-area: chart; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .d-side { grid-area: side; border-left: 1px solid var(--line); overflow-y: auto; min-height: 0; }
