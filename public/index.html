@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="WebTrader">
+  <meta name="theme-color" content="#0f1115">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <title>WebTrader</title>
+  <link rel="stylesheet" href="/style.css">
+  <script>
+    // iOS home-screen web apps with a black-translucent status bar report a viewport that is
+    // short by the status-bar height, leaving an empty strip at the bottom. Size the app to
+    // the real screen instead when running standalone.
+    (function () {
+      var standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+      function fit() {
+        var h = window.innerHeight;
+        if (standalone && /iP(hone|od|ad)/.test(navigator.userAgent)) {
+          var portrait = window.innerWidth < window.innerHeight;
+          var full = portrait ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
+          // ignore while the keyboard is open (viewport much shorter than the screen)
+          if (full - h < 120) h = full;
+        }
+        document.documentElement.style.setProperty('--app-h', h + 'px');
+      }
+      fit();
+      addEventListener('resize', fit);
+      addEventListener('orientationchange', function () { setTimeout(fit, 300); });
+    })();
+  </script>
+</head>
+<body>
+  <!-- ============ LOGIN ============ -->
+  <section id="login" class="screen hidden">
+    <form id="loginForm" class="login-card" autocomplete="off">
+      <div class="brand"><span class="logo">◆</span> WebTrader</div>
+      <p class="muted small">Đăng nhập bằng Exness Trader API key</p>
+
+      <label id="appPassRow" class="hidden">Mật khẩu ứng dụng
+        <input name="appPassword" type="password" autocomplete="current-password">
+      </label>
+
+      <div id="credFields">
+        <label>API key
+          <input name="apiKey" placeholder="exnsk-..." autocapitalize="off" spellcheck="false">
+        </label>
+        <label>API secret (private key)
+          <textarea name="apiSecret" rows="3" placeholder="128 ký tự hex hoặc PEM" autocapitalize="off" spellcheck="false"></textarea>
+        </label>
+        <label>Account ID
+          <input name="accountId" inputmode="numeric" pattern="[0-9]*" placeholder="12345678">
+        </label>
+        <details>
+          <summary>Nâng cao</summary>
+          <label>Gateway URL (DNS widget trong Key Management)
+            <input name="gatewayUrl" placeholder="https://..." autocapitalize="off" spellcheck="false">
+          </label>
+          <label>Access point (bỏ qua discovery nếu đã biết)
+            <input name="accessPoint" placeholder="https://ap-xxxx.exness.com" autocapitalize="off" spellcheck="false">
+          </label>
+        </details>
+      </div>
+      <p id="serverCredNote" class="muted small hidden">Server đã cấu hình sẵn key. Để trống các ô key để dùng key của server.</p>
+
+      <label class="check"><input type="checkbox" name="remember" checked> Ghi nhớ đăng nhập trên thiết bị này</label>
+      <button type="submit" class="btn primary block" id="loginBtn">Đăng nhập</button>
+      <p id="loginErr" class="err small"></p>
+      <p class="muted tiny">Key chỉ được giữ trong RAM của server (Node.js) để ký request, không lưu trên điện thoại.</p>
+    </form>
+  </section>
+
+  <!-- ============ APP ============ -->
+  <section id="app" class="screen hidden">
+    <header class="topbar">
+      <div id="topTitle">Báo giá</div>
+      <div id="topCenter" class="top-center hidden"></div>
+      <div class="topright">
+        <span id="connDot" class="dot" title="Kết nối"></span>
+        <button id="topAction" class="icon-btn" aria-label="Thêm">＋</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- Quotes -->
+      <div id="view-quotes" class="view">
+        <div class="quotes-head"><span>Symbol</span><span>Bid</span><span>Ask</span></div>
+        <ul id="quoteList" class="list"></ul>
+      </div>
+
+      <!-- Chart -->
+      <div id="view-chart" class="view hidden">
+        <div class="chart-toolbar">
+          <button id="chartSymbol" class="chip strong">—</button>
+          <div id="tfBar" class="tfbar"></div>
+          <button id="linesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ">Lệnh</button>
+          <button id="tradeToggle" class="chip" title="Ẩn/hiện nút giao dịch">B/S</button>
+        </div>
+        <div class="chart-ohlc" id="chartOhlc"></div>
+        <div class="chart-wrap">
+          <div id="chart" class="chart"></div>
+          <div id="countdown" class="countdown hidden"></div>
+        </div>
+        <div class="chart-trade" id="chartTrade">
+          <div class="ct-mode">
+            <div class="seg mini" id="ctMode"><button type="button" data-m="market" class="on">Market</button><button type="button" data-m="limit">Limit</button></div>
+            <div class="ct-price hidden" id="ctPriceBox">
+              <button type="button" data-d="-1">−</button>
+              <input id="ctPrice" inputmode="decimal" placeholder="Chạm chart để chọn giá">
+              <button type="button" data-d="1">＋</button>
+            </div>
+          </div>
+          <div class="ct-btns">
+            <button class="btn sell" id="chartSell"><span id="ctSellLbl">SELL</span><b id="chartBid">—</b></button>
+            <input id="chartVol" class="vol" type="text" inputmode="decimal" value="0.01" aria-label="Khối lượng">
+            <button class="btn buy" id="chartBuy"><span id="ctBuyLbl">BUY</span><b id="chartAsk">—</b></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Trade -->
+      <div id="view-trade" class="view hidden">
+        <div class="acct-summary" id="acctSummary"></div>
+        <div class="trade-actions">
+          <button class="btn ghost" id="bulkBtn">⚡ Hàng loạt</button>
+          <button class="btn primary" id="newOrderBtn">＋ Lệnh mới</button>
+        </div>
+        <h4 class="section">Lệnh đang mở</h4>
+        <ul id="positionList" class="list"></ul>
+        <h4 class="section">Lệnh chờ</h4>
+        <ul id="orderList" class="list"></ul>
+      </div>
+
+      <!-- History -->
+      <div id="view-history" class="view hidden">
+        <div class="seg" id="histRange">
+          <button data-d="1">Hôm nay</button><button data-d="7" class="on">7 ngày</button><button data-d="30">30 ngày</button>
+        </div>
+        <div class="acct-summary" id="histSummary"></div>
+        <ul id="dealList" class="list"></ul>
+        <button id="histMore" class="btn ghost block hidden">Tải thêm</button>
+      </div>
+
+      <!-- Settings -->
+      <div id="view-settings" class="view hidden">
+        <div id="acctInfo" class="kv"></div>
+        <a href="/web" class="btn ghost block" style="display:block;text-align:center;text-decoration:none;color:var(--text);margin:0 14px 10px;width:calc(100% - 28px)">🖥 Mở bản máy tính</a>
+        <button id="logoutBtn" class="btn danger block">Đăng xuất</button>
+        <p class="muted tiny center">Mẹo: Safari → Chia sẻ → “Thêm vào MH chính” để dùng như app.</p>
+      </div>
+    </main>
+
+    <nav class="tabbar">
+      <button data-view="quotes" class="on"><i>⇅</i><span>Báo giá</span></button>
+      <button data-view="chart"><i>📈</i><span>Biểu đồ</span></button>
+      <button data-view="trade"><i>💼</i><span>Giao dịch</span></button>
+      <button data-view="history"><i>🕘</i><span>Lịch sử</span></button>
+      <button data-view="settings"><i>⚙︎</i><span>Cài đặt</span></button>
+    </nav>
+  </section>
+
+  <!-- ============ SHEETS ============ -->
+  <div id="sheetBackdrop" class="backdrop hidden"></div>
+  <div id="sheet" class="sheet hidden" role="dialog"></div>
+  <a id="desktopHint" href="/web" class="desktop-hint hidden">🖥 Màn hình rộng? Mở bản máy tính →</a>
+  <div id="toasts"></div>
+
+  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/core.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

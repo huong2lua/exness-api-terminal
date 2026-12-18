@@ -1,0 +1,89 @@
+/* Desktop layout – loaded after style.css (shares variables, login, toasts, buttons). */
+body.desktop { font-size: 13px; }
+body.desktop #app { max-width: none; margin: 0; border: 0; height: 100%; }
+body.desktop .toast { max-width: 420px; margin-left: auto; }
+body.desktop #toasts { top: 52px; }
+body.desktop input, body.desktop select, body.desktop textarea { font-size: 13px; padding: 7px 9px; border-radius: 7px; }
+body.desktop .btn { padding: 8px 12px; border-radius: 8px; }
+body.desktop .chip { cursor: pointer; text-decoration: none; color: var(--text); display: inline-block; }
+body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); background: transparent; }
+
+.d-head { display: flex; align-items: center; gap: 16px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg2); height: 44px; flex: none; position: relative; }
+.brand-s { font-weight: 700; font-size: 15px; }
+.d-pnl { position: absolute; left: 50%; transform: translateX(-50%); font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.d-pnl.up { color: var(--up); } .d-pnl.down { color: var(--down); }
+.d-head-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+
+.d-main {
+  --left: 300px; --right: 280px; --bottom: 240px;
+  flex: 1; min-height: 0; display: grid;
+  grid-template-columns: var(--left) 1fr var(--right);
+  grid-template-rows: 1fr 5px var(--bottom);
+  grid-template-areas: "watch chart side" "split split split" "bottom bottom bottom";
+}
+.d-watch { grid-area: watch; border-right: 1px solid var(--line); overflow-y: auto; min-height: 0; }
+.d-chart { grid-area: chart; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.d-side { grid-area: side; border-left: 1px solid var(--line); overflow-y: auto; min-height: 0; }
+.d-split { grid-area: split; background: var(--line); cursor: row-resize; }
+.d-split:hover, .d-split.drag { background: var(--up); }
+.d-bottom { grid-area: bottom; display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+
+.d-panel-title { padding: 8px 10px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; border-bottom: 1px solid var(--line); background: var(--bg2); }
+.d-add { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+
+.d-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.d-table th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 5px 8px; position: sticky; top: 0; background: var(--bg2); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none; }
+.d-table th[data-sort] { cursor: pointer; }
+.d-table th[data-sort]:hover { color: var(--text); }
+.d-table td { padding: 5px 8px; border-bottom: 1px solid #1b1f27; white-space: nowrap; }
+.d-table tr:hover td { background: #161a22; }
+.d-quotes td { cursor: pointer; }
+.d-quotes tr.sel td { background: #1a2333; }
+.d-quotes td:nth-child(2), .d-quotes td:nth-child(3) { font-weight: 600; text-align: right; }
+.d-quotes th:nth-child(2), .d-quotes th:nth-child(3), .d-quotes td:nth-child(4), .d-quotes th:nth-child(4) { text-align: right; }
+.d-quotes td:nth-child(4) { color: var(--muted); font-size: 11px; }
+.d-quotes .rm { color: var(--muted); visibility: hidden; padding: 0 4px; }
+.d-quotes tr:hover .rm { visibility: visible; }
+.d-quotes .rm:hover { color: var(--down); }
+
+.d-chart .chart-toolbar { flex: none; }
+.d-chart .chart-wrap { flex: 1; min-height: 0; }
+.drag-tip { position: absolute; z-index: 4; pointer-events: none; background: #2a2f3a; border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.d-order { padding: 10px; display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--line); }
+.d-order label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.d-step { display: flex; gap: 4px; }
+.d-step input { text-align: center; }
+.d-step button { width: 30px; flex: none; background: var(--bg3); border-radius: 7px; font-size: 16px; }
+.d-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.d-bs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.d-bs .btn { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 4px; }
+.d-bs .btn b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.d-acct { padding: 10px; font-size: 13px; }
+
+.d-tabs { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--bg2); flex: none; }
+.d-tabs > button { padding: 5px 10px; border-radius: 6px; color: var(--muted); font-size: 12px; }
+.d-tabs > button.on { background: var(--bg3); color: var(--text); }
+.d-bulk, .d-hist-range { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.d-bulk .chip, .d-hist-range .chip { font-size: 11px; padding: 4px 8px; }
+.d-tabbody { flex: 1; overflow: auto; min-height: 0; }
+.d-grid td.num, .d-grid th.num { text-align: right; }
+.d-grid .act { display: flex; gap: 4px; align-items: center; }
+.d-grid .act button { padding: 2px 7px; border-radius: 5px; background: var(--bg3); font-size: 11px; }
+.d-grid .act button.x { color: var(--down); }
+.d-grid .act input { width: 56px; padding: 2px 4px; font-size: 11px; border-radius: 5px; text-align: center; }
+.d-grid td.edit { cursor: pointer; text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }
+.d-grid td.edit:hover { color: var(--accent); }
+.d-hist-sum { padding: 6px 10px; display: flex; gap: 24px; color: var(--muted); }
+.d-hist-sum b { color: var(--text); }
+#dHistMore { margin: 8px 10px; }
+
+.d-modal { position: fixed; z-index: 21; top: 50%; left: 50%; transform: translate(-50%, -50%); background: var(--bg2); border: 1px solid var(--line);
+  border-radius: 12px; padding: 16px; width: 420px; max-width: 92vw; max-height: 80vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+.d-modal h3 { margin: 0 0 10px; font-size: 16px; }
+.d-modal .row { display: flex; gap: 10px; margin-bottom: 10px; }
+.d-modal .row > * { flex: 1; }
+.d-modal label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.d-modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+
+.chart.drag-hover, .chart.drag-hover * { cursor: ns-resize !important; }

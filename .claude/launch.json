@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "webtrader-mock", "runtimeExecutable": "node", "runtimeArgs": ["server.js"], "port": 3077, "env": { "MOCK": "1", "PORT": "3077" } }
+  ]
+}

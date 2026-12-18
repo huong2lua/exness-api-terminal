@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f1115">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <title>WebTrader – Desktop</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/desktop.css">
+</head>
+<body class="desktop">
+  <!-- ============ LOGIN (same form as mobile) ============ -->
+  <section id="login" class="screen hidden">
+    <form id="loginForm" class="login-card" autocomplete="off">
+      <div class="brand"><span class="logo">◆</span> WebTrader</div>
+      <p class="muted small">Đăng nhập bằng Exness Trader API key</p>
+      <label id="appPassRow" class="hidden">Mật khẩu ứng dụng
+        <input name="appPassword" type="password" autocomplete="current-password">
+      </label>
+      <div id="credFields">
+        <label>API key
+          <input name="apiKey" placeholder="exnsk-..." autocapitalize="off" spellcheck="false">
+        </label>
+        <label>API secret (private key)
+          <textarea name="apiSecret" rows="3" placeholder="128 ký tự hex hoặc PEM" autocapitalize="off" spellcheck="false"></textarea>
+        </label>
+        <label>Account ID
+          <input name="accountId" inputmode="numeric" pattern="[0-9]*" placeholder="12345678">
+        </label>
+        <details>
+          <summary>Nâng cao</summary>
+          <label>Gateway URL (DNS widget trong Key Management)
+            <input name="gatewayUrl" placeholder="https://..." autocapitalize="off" spellcheck="false">
+          </label>
+          <label>Access point (bỏ qua discovery nếu đã biết)
+            <input name="accessPoint" placeholder="https://ap-xxxx.exness.com" autocapitalize="off" spellcheck="false">
+          </label>
+        </details>
+      </div>
+      <p id="serverCredNote" class="muted small hidden">Server đã cấu hình sẵn key. Để trống các ô key để dùng key của server.</p>
+      <label class="check"><input type="checkbox" name="remember" checked> Ghi nhớ đăng nhập trên thiết bị này</label>
+      <button type="submit" class="btn primary block" id="loginBtn">Đăng nhập</button>
+      <p id="loginErr" class="err small"></p>
+      <p class="muted tiny">Key chỉ được giữ trong RAM của server (Node.js) để ký request, không lưu trên trình duyệt.</p>
+    </form>
+  </section>
+
+  <!-- ============ DESKTOP APP ============ -->
+  <section id="app" class="screen hidden">
+    <header class="d-head">
+      <div class="brand-s"><span class="logo">◆</span> WebTrader</div>
+      <div id="dAcct" class="muted small"></div>
+      <div id="dPnl" class="d-pnl"></div>
+      <div class="d-head-right">
+        <span id="connDot" class="dot" title="Kết nối"></span>
+        <span class="muted tiny" title="Phím tắt">⌨ Shift+B / Shift+S · 1–9 khung TG · ↑↓ lot · Esc</span>
+        <a class="chip" href="/">📱 Bản điện thoại</a>
+        <button id="dLogout" class="chip">Đăng xuất</button>
+      </div>
+    </header>
+
+    <div class="d-main" id="dMain">
+      <!-- watchlist -->
+      <aside class="d-watch">
+        <div class="d-panel-title">Báo giá</div>
+        <div class="d-add">
+          <input id="dAddSym" list="dSymList" placeholder="+ Thêm symbol (Enter)" autocapitalize="characters" spellcheck="false">
+          <datalist id="dSymList"></datalist>
+        </div>
+        <table class="d-table d-quotes">
+          <thead><tr><th>Symbol</th><th>Bid</th><th>Ask</th><th>Spr</th><th></th></tr></thead>
+          <tbody id="dQuotes"></tbody>
+        </table>
+      </aside>
+
+      <!-- chart -->
+      <section class="d-chart">
+        <div class="chart-toolbar">
+          <button id="dChartSym" class="chip strong">—</button>
+          <div id="dTfBar" class="tfbar"></div>
+          <button id="dLinesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ (phím L)">Lệnh</button>
+        </div>
+        <div class="chart-ohlc" id="dOhlc"></div>
+        <div class="chart-wrap">
+          <div id="dChart" class="chart"></div>
+          <div id="dCountdown" class="countdown hidden"></div>
+          <div id="dDragTip" class="drag-tip hidden"></div>
+        </div>
+      </section>
+
+      <!-- order panel + account -->
+      <aside class="d-side">
+        <div class="d-panel-title">Đặt lệnh · <span id="dOrdSym">—</span></div>
+        <form id="dOrder" class="d-order" autocomplete="off">
+          <label>Loại lệnh
+            <select name="kind">
+              <option value="market">Market (khớp ngay)</option>
+              <option value="buy-limit">Buy Limit</option><option value="sell-limit">Sell Limit</option>
+              <option value="buy-stop">Buy Stop</option><option value="sell-stop">Sell Stop</option>
+            </select>
+          </label>
+          <label>Khối lượng (lot)
+            <div class="d-step"><button type="button" data-step="-1" data-for="volume">−</button><input name="volume" value="0.01" inputmode="decimal"><button type="button" data-step="1" data-for="volume">＋</button></div>
+          </label>
+          <label id="dPriceRow" class="hidden">Giá đặt <span class="muted tiny">(click lên chart để chọn)</span>
+            <div class="d-step"><button type="button" data-step="-1" data-for="price">−</button><input name="price" inputmode="decimal"><button type="button" data-step="1" data-for="price">＋</button></div>
+          </label>
+          <div class="d-two">
+            <label>Stop Loss<input name="sl" inputmode="decimal" placeholder="—"></label>
+            <label>Take Profit<input name="tp" inputmode="decimal" placeholder="—"></label>
+          </div>
+          <div class="d-bs">
+            <button type="button" class="btn sell" id="dSell"><span id="dSellLbl">SELL</span><b id="dBid">—</b></button>
+            <button type="button" class="btn buy" id="dBuy"><span id="dBuyLbl">BUY</span><b id="dAsk">—</b></button>
+          </div>
+          <p class="muted tiny" id="dSpecs"></p>
+        </form>
+        <div class="d-panel-title">Tài khoản</div>
+        <div class="kv d-acct" id="dSummary"></div>
+      </aside>
+
+      <div class="d-split" id="dSplit" title="Kéo để đổi chiều cao"></div>
+
+      <!-- bottom: positions / orders / history -->
+      <section class="d-bottom">
+        <div class="d-tabs">
+          <button data-tab="pos" class="on">Lệnh mở <span id="dPosCount"></span></button>
+          <button data-tab="ord">Lệnh chờ <span id="dOrdCount"></span></button>
+          <button data-tab="hist">Lịch sử</button>
+          <div class="d-bulk" id="dBulkBar">
+            <button class="chip" data-bulk="be">BE hàng loạt</button>
+            <button class="chip" data-bulk="profit">Đóng lệnh lãi</button>
+            <button class="chip" data-bulk="loss">Đóng lệnh lỗ</button>
+            <button class="chip" data-bulk="buy">Đóng BUY</button>
+            <button class="chip" data-bulk="sell">Đóng SELL</button>
+            <button class="chip" data-bulk="sym">Đóng symbol đang xem</button>
+            <button class="chip" data-bulk="pending">Huỷ lệnh chờ</button>
+            <button class="chip danger" data-bulk="all">Đóng tất cả</button>
+          </div>
+          <div class="d-hist-range hidden" id="dHistRange">
+            <button class="chip" data-d="1">Hôm nay</button><button class="chip on" data-d="7">7 ngày</button><button class="chip" data-d="30">30 ngày</button>
+          </div>
+        </div>
+        <div class="d-tabbody">
+          <table class="d-table d-grid" id="dPosTable">
+            <thead><tr>
+              <th data-sort="instrument">Symbol</th><th data-sort="position_id">#</th><th data-sort="side">Loại</th><th data-sort="volume">Lot</th>
+              <th data-sort="open_price">Giá vào</th><th>Giá hiện tại</th><th>SL</th><th>TP</th><th data-sort="create_time">Thời gian</th>
+              <th>Swap</th><th data-sort="pnl">Lãi/lỗ</th><th></th>
+            </tr></thead>
+            <tbody id="dPosBody"></tbody>
+          </table>
+          <table class="d-table d-grid hidden" id="dOrdTable">
+            <thead><tr><th>Symbol</th><th>#</th><th>Loại</th><th>Lot</th><th>Giá đặt</th><th>Giá hiện tại</th><th>SL</th><th>TP</th><th>Thời gian</th><th></th></tr></thead>
+            <tbody id="dOrdBody"></tbody>
+          </table>
+          <div id="dHist" class="hidden">
+            <div class="d-hist-sum" id="dHistSum"></div>
+            <table class="d-table d-grid">
+              <thead><tr><th>Thời gian</th><th>Symbol</th><th>#Deal</th><th>#Lệnh</th><th>Loại</th><th>Hướng</th><th>Lot</th><th>Giá</th><th>Lãi/lỗ</th></tr></thead>
+              <tbody id="dHistBody"></tbody>
+            </table>
+            <button id="dHistMore" class="btn ghost hidden">Tải thêm</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- modal -->
+  <div id="dModalBack" class="backdrop hidden"></div>
+  <div id="dModal" class="d-modal hidden" role="dialog"></div>
+  <div id="toasts"></div>
+
+  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/core.js"></script>
+  <script src="/desktop.js"></script>
+</body>
+</html>
