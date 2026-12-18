@@ -603,7 +603,7 @@
       items = Object.values(groups).flat().map((it) => {
         // row = [ghost buttons (TP/SL not set yet)] [tag: volume | text | ×]
         const el = document.createElement('div');
-        el.className = 'lrow';
+        el.className = it.fill ? 'lrow top' : 'lrow'; // position / pending tags stay above SL/TP tags
         el.style.setProperty('--c', it.color);
         if (it.ink) el.style.setProperty('--ink', it.ink);
         el.innerHTML = (it.ghosts || []).map((g, i) => `<button class="gh" data-g="${i}" style="--g:${g.color}" title="${esc(g.title || '')}">${esc(g.label)}</button>`).join('')
