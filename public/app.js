@@ -766,6 +766,7 @@
       const r = await api('GET', url);
       h.items.push(...(r.items || []));
       h.cursor = r.has_more ? r.next_cursor : null;
+      if (reset) h.truncated = Boolean(r.truncated);
       renderHistory();
     } catch (e) {
       $('#dealList').innerHTML = `<li class="empty">${esc(e.message)}</li>`;
@@ -781,7 +782,7 @@
       else if (d.type === 'close') { profit += a; n++; }
       else if (d.type && d.type !== 'open') profit += a;
     }
-    $('#histSummary').innerHTML = `<span>Lợi nhuận (${n} lệnh đóng)</span><span class="${profit >= 0 ? 'up' : 'down'}">${fmtM(profit)} ${esc(S.currency)}</span><span>Nạp/rút</span><span>${fmtM(deposit)}</span>`;
+    $('#histSummary').innerHTML = `<span>Lợi nhuận (${n} lệnh đóng)</span><span class="${profit >= 0 ? 'up' : 'down'}">${fmtM(profit)} ${esc(S.currency)}</span><span>Nạp/rút</span><span>${fmtM(deposit)}</span>${S.hist.truncated ? '<span class="muted" style="grid-column:1/-1">Chỉ lấy được lịch sử trong giới hạn Exness cho phép</span>' : ''}`;
     $('#dealList').innerHTML = deals.length ? deals.map((d) => {
       const a = d.profit && d.profit.amount;
       const open = openRows.has('d' + d.deal_id) ? ' open' : '';

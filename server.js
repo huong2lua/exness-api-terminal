@@ -540,12 +540,72 @@ app.delete('/api/positions/:id', auth, async (req, res) => {
 
 app.get('/api/operations/:id', auth, async (req, res) => res.json(await req.s.client.operation(req.params.id)));
 
+// Exness rejects a from/to range longer than its history window (code 3004), so a long range
+// is fetched in chunks, newest first, following each chunk's cursor to the end.
+const HIST_CHUNK_MS = 7 * 86400e3;
+const HIST_MIN_CHUNK_MS = 3600e3; // near the history depth limit, lose at most this much
+const HIST_MAX_PAGES = 50; // per chunk, guards against a cursor that never ends
+const isRangeError = (e) => e instanceof ApiError && Number(e.code) === 3004;
+const isoSec = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+async function fetchHistoryRange(s, kind, fromMs, toMs, { limit, instrument }) {
+  const call = (q) => (kind === 'deals' ? s.client.dealsHistory(q) : s.client.ordersHistory(q));
+  const items = [];
+  let truncated = false;
+  let end = toMs;
+  let chunk = s.histChunkMs || HIST_CHUNK_MS;
+  while (end > fromMs) {
+    const start = Math.max(fromMs, end - chunk);
+    let page;
+    try {
+      page = await call({ from: isoSec(start), to: isoSec(end), limit, instrument });
+    } catch (e) {
+      if (!isRangeError(e)) throw e;
+      if (chunk > HIST_MIN_CHUNK_MS) {
+        chunk = Math.max(HIST_MIN_CHUNK_MS, Math.floor(chunk / 2));
+        // the newest chunk cannot hit the depth limit, so its failure is about range length: remember it
+        if (end === toMs) s.histChunkMs = chunk;
+        continue; // retry this end with a smaller chunk
+      }
+      truncated = true; // older than the history depth Exness allows
+      break;
+    }
+    const got = [...((page && page.items) || [])];
+    for (let n = 0; page && page.has_more && page.next_cursor && n < HIST_MAX_PAGES; n++) {
+      page = await call({ cursor: page.next_cursor, limit });
+      got.push(...((page && page.items) || []));
+    }
+    items.push(...got);
+    end = start;
+  }
+  const t = (x) => Date.parse(x.event_time || (x.deal || x.order || x).create_time || '') || 0;
+  const seen = new Set();
+  const out = items
+    .filter((x) => {
+      const o = x.deal || x.order || x;
+      const id = `${x.event_time || ''}|${o.deal_id || o.order_id || o.id || ''}`;
+      if (seen.has(id)) return false; // chunk borders are inclusive on both sides
+      seen.add(id);
+      return true;
+    })
+    .sort((a, b) => t(a) - t(b));
+  return { items: out, has_more: false, ...(truncated ? { truncated: true } : {}) };
+}
+
 app.get('/api/history/:kind', auth, async (req, res) => {
+  const { kind } = req.params;
+  if (kind !== 'deals' && kind !== 'orders') return res.status(404).end();
   const { from, to, cursor, limit, instrument } = req.query;
-  const q = cursor ? { cursor, limit } : { from, to, limit, instrument };
-  if (req.params.kind === 'deals') return res.json(await req.s.client.dealsHistory(q));
-  if (req.params.kind === 'orders') return res.json(await req.s.client.ordersHistory(q));
-  res.status(404).end();
+  if (cursor) {
+    const q = { cursor, limit };
+    return res.json(await (kind === 'deals' ? req.s.client.dealsHistory(q) : req.s.client.ordersHistory(q)));
+  }
+  const fromMs = Date.parse(from);
+  const toMs = to ? Date.parse(to) : Date.now();
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+    return res.status(400).json({ error: 'Khoảng thời gian không hợp lệ' });
+  }
+  res.json(await fetchHistoryRange(req.s, kind, fromMs, toMs, { limit, instrument }));
 });
 
 // Bulk close / cancel / SL. Each phase runs up to BULK_CONCURRENCY requests at once; the client
