@@ -301,8 +301,39 @@
     }
   }
 
+  // Open price/time/side of every position we have seen, kept in localStorage, so the history can show
+  // "open → close" even when the opening deal is older than the loaded history range.
+  const OPEN_MAX = 2000;
+  function rememberOpen(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    const m = LS.get('openInfo', {});
+    let changed = false;
+    for (const p of list) {
+      const id = p && p.position_id;
+      if (!id || !(Number(p.open_price) > 0) || m[id]) continue;
+      m[id] = { price: p.open_price, time: p.create_time, side: sideOf(p), vol: p.initial_volume || p.volume };
+      changed = true;
+    }
+    if (!changed) return;
+    const keys = Object.keys(m);
+    if (keys.length > OPEN_MAX) for (const k of keys.slice(0, keys.length - OPEN_MAX)) delete m[k];
+    LS.set('openInfo', m);
+  }
+
+  // Open info for a deal's position: the 'open' deal in `deals` if loaded, else what rememberOpen saved.
+  function openInfoFor(deal, deals) {
+    const id = deal && deal.position_id;
+    if (!id) return null;
+    const o = deals.find((d) => d.type === 'open' && String(d.position_id) === String(id));
+    if (o) return { price: o.price, time: o.create_time, side: sideOf(o), vol: o.volume };
+    const live = S.positions.find((p) => String(p.position_id) === String(id));
+    if (live) return { price: live.open_price, time: live.create_time, side: sideOf(live), vol: live.volume };
+    return LS.get('openInfo', {})[id] || null;
+  }
+
   function merge(key, idKey, items) {
     if (!Array.isArray(items)) return;
+    if (key === 'positions') rememberOpen(items);
     for (const it of items) {
       const i = S[key].findIndex((x) => String(x[idKey]) === String(it[idKey]));
       const gone = it.state && CLOSED.has(String(it.state).toLowerCase());
@@ -317,6 +348,7 @@
     if (!p) return;
     S.orders = p.orders || [];
     S.positions = p.positions || [];
+    rememberOpen(S.positions);
     if (p.account_state) S.acct = { ...S.acct, ...p.account_state };
     [...new Set([...S.positions, ...S.orders].map((x) => x.instrument).filter(Boolean))].forEach(cond);
     resubscribe();
@@ -649,7 +681,12 @@
         if (it.tf !== tf) { it.el.style.transform = tf; it.tf = tf; }
       }
     }
-    (function loop() { update(); requestAnimationFrame(loop); })();
+    // Track the chart every frame while it is on screen; when its view is hidden, just check back 4×/s.
+    (function loop() {
+      if (wrap.offsetParent === null) return setTimeout(loop, 250);
+      update();
+      requestAnimationFrame(loop);
+    })();
     const layer = { set, update };
     tagLayers.push(layer);
     return layer;
@@ -663,6 +700,6 @@
     watchOp, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
     bulkClose, bulkBe, bulkRun,
     toBar, dedupe, loadCandles, applyTickToBars, nextCloseMs,
-    tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
+    tagLayer, pendLabel, resetChartView, openInfoFor, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
   };
 })();

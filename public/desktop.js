@@ -7,7 +7,7 @@
     logout, saveWatch, resubscribe,
     convert, posPnl, floatingPnl, accountSummary, sltpOf, pendingOrders, beCandidates,
     sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
+    bulkClose, bulkBe, loadCandles, applyTickToBars, nextCloseMs, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide, openInfoFor,
   } = window.WT;
 
   const D = {
@@ -261,6 +261,7 @@
     LS.set('showLines', !LS.get('showLines', true));
     $('#dLinesToggle').classList.toggle('on', LS.get('showLines', true));
     drawLines();
+    if (D.pendPrice !== null) setPendPrice(D.pendPrice);
   }
 
   async function loadChart() {
@@ -515,7 +516,8 @@
     const ser = S.chart.series;
     if (ser) {
       if (D.pendLine) ser.removePriceLine(D.pendLine);
-      D.pendLine = ser.createPriceLine({ price: D.pendPrice, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
+      // hidden along with the other order lines when the "Lệnh" toggle is off
+      D.pendLine = !LS.get('showLines', true) ? null : ser.createPriceLine({ price: D.pendPrice, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
     }
     previewTag();
     updateOrderPrices();
@@ -868,6 +870,12 @@
     }
   }
 
+  // open price of a close deal's position (from the loaded open deal or the remembered positions)
+  function openPx(d, deals) {
+    const o = openInfoFor(d, deals);
+    return o ? fmtP(d.instrument, o.price) : '—';
+  }
+
   function renderHistory() {
     const deals = S.hist.items.map((x) => x.deal || x).filter(ofChart).slice().reverse();
     let profit = 0, deposit = 0, n = 0;
@@ -882,8 +890,9 @@
       const a = d.profit && d.profit.amount;
       return `<tr><td class="muted">${fmtT(d.create_time)}</td><td>${esc(d.instrument || '')}</td><td class="muted">${esc(d.deal_id)}</td><td class="muted">${esc(d.position_id || '')}</td>
         <td>${esc(d.type)}</td><td class="side ${sideOf(d)}">${sideOf(d)}</td><td class="num">${esc(d.volume ?? '')}</td>
+        <td class="num">${d.type === 'close' ? openPx(d, deals) : ''}</td>
         <td class="num">${d.price ? fmtP(d.instrument, d.price) : ''}</td><td class="num ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined && d.type !== 'open' ? fmtM(a) : ''}</td></tr>`;
-    }).join('') : `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">${emptyMsg('giao dịch')}</td></tr>`;
+    }).join('') : `<tr><td colspan="10" class="muted" style="text-align:center;padding:18px">${emptyMsg('giao dịch')}</td></tr>`;
     $('#dHistMore').classList.toggle('hidden', !S.hist.cursor);
   }
 

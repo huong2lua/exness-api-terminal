@@ -7,7 +7,7 @@
     logout, resubscribe, refreshSnapshot,
     posPnl, floatingPnl, sltpOf, beCandidates,
     watchOp, sendMarket, toBar, dedupe, nextCloseMs: coreNextClose,
-    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
+    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide, openInfoFor,
   } = window.WT;
 
   /* ------------------------------------------------------------ core hooks */
@@ -188,6 +188,7 @@
         LS.set('showLines', !LS.get('showLines', true));
         $('#linesToggle').classList.toggle('on', LS.get('showLines', true));
         drawPositionLines();
+        if (S.ct.price !== null) setLimitPrice(S.ct.price);
       });
       $('#linesToggle').classList.toggle('on', LS.get('showLines', true));
       // Market / Limit
@@ -315,7 +316,8 @@
     const ser = S.chart.series;
     if (ser) {
       if (S.ct.line) ser.removePriceLine(S.ct.line);
-      S.ct.line = ser.createPriceLine({ price: S.ct.price, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
+      // hidden along with the other order lines when the "Lệnh" toggle is off
+      S.ct.line = !LS.get('showLines', true) ? null : ser.createPriceLine({ price: S.ct.price, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
     }
     previewTag();
     updateChartTradeBar();
@@ -660,32 +662,71 @@
       <span>Ký quỹ tự do</span><span>${fmtM(free)}</span>
       <span>Mức ký quỹ</span><span>${isNaN(lvl) ? '—' : lvl.toFixed(2) + '%'}</span>`;
 
+    // Rebuild the lists only when their structure changes; ticks just patch text (keeps taps working).
+    const pend = pendingOrders();
+    const key = JSON.stringify([
+      S.positions.map((p) => { const st = sltpOf(p); return [p.position_id, p.volume, p.open_price, st.stop_loss_price, st.take_profit_price, p.swap, p.commission, p.create_time]; }),
+      pend.map((o) => [o.order_id, o.volume, o.price, o.stop_loss_price, o.take_profit_price, o.order_type || o.type, o.create_time]),
+      [...S.conds.keys()],
+    ]);
+    if (key !== tradeKey) {
+      tradeKey = key;
+      buildTradeLists(pend);
+    }
+    updateTradeLive();
+  }
+  let tradeKey = null;
+  const openRows = new Set(); // expanded history rows ('d'+deal_id)
+
+  function updateTradeLive() {
+    for (const li of $$('#positionList li[data-id]')) {
+      const p = S.positions.find((x) => String(x.position_id) === li.dataset.id);
+      if (!p) continue;
+      const t = S.ticks.get(p.instrument);
+      const cur = li.querySelector('[data-f=cur]');
+      const curTxt = fmtP(p.instrument, t ? (sideOf(p) === 'buy' ? t.bid : t.ask) : undefined);
+      if (cur.textContent !== curTxt) cur.textContent = curTxt;
+      const pnl = posPnl(p), cell = li.querySelector('[data-f=pnl]');
+      const txt = isNaN(pnl) ? '…' : fmtM(pnl);
+      if (cell.textContent !== txt) cell.textContent = txt;
+      const cls = `pnl ${pnl >= 0 ? 'up' : 'down'}`;
+      if (cell.className !== cls) cell.className = cls;
+    }
+  }
+
+  // "SL x TP y" for the compact row; a missing / zero level shows as 0.00 like the terminal does
+  function sltpTxt(sym, st) {
+    const v = (x) => (Number(x) > 0 ? fmtP(sym, x) : '0.00');
+    return `SL ${v(st.stop_loss_price)} TP ${v(st.take_profit_price)}`;
+  }
+
+  function buildTradeLists(pend) {
     const pl = $('#positionList');
     pl.innerHTML = S.positions.length ? S.positions.map((p) => {
-      const pnl = posPnl(p);
-      const t = S.ticks.get(p.instrument);
-      const cur = t ? (sideOf(p) === 'buy' ? t.bid : t.ask) : undefined;
       const st = sltpOf(p);
+      const side = esc(sideOf(p));
       return `<li class="pos" data-id="${esc(p.position_id)}">
-        <div class="title">${esc(p.instrument)} <span class="side ${sideOf(p)}">${sideOf(p)} ${esc(p.volume)}</span></div>
-        <div class="pnl ${pnl >= 0 ? 'up' : 'down'}">${isNaN(pnl) ? '…' : fmtM(pnl)}</div>
-        <div class="meta">${fmtP(p.instrument, p.open_price)} → ${fmtP(p.instrument, cur)}</div>
-        <div class="meta" style="text-align:right">${st.stop_loss_price ? 'SL ' + fmtP(p.instrument, st.stop_loss_price) : ''} ${st.take_profit_price ? 'TP ' + fmtP(p.instrument, st.take_profit_price) : ''}</div>
-        <div class="meta">#${esc(p.position_id)} · ${fmtT(p.create_time)}</div>
-        <div class="meta" style="text-align:right">${p.swap ? 'swap ' + esc(p.swap) : ''} ${p.commission ? 'com ' + esc(p.commission) : ''}</div>
+        <div class="title">${esc(p.instrument)} <span class="side ${side}">${side} ${esc(p.volume)}</span></div>
+        <div class="pnl" data-f="pnl">…</div>
+        <div class="meta">${fmtP(p.instrument, p.open_price)} → <span data-f="cur">—</span></div>
+        <div class="meta right">${sltpTxt(p.instrument, st)}</div>
       </li>`;
     }).join('') : '<li class="empty">Không có lệnh mở</li>';
 
-    const pend = S.orders.filter((o) => o.order_type !== 'sltp' && o.type !== 'sltp');
     const ol = $('#orderList');
     ol.innerHTML = pend.length ? pend.map((o) => `<li class="pos" data-oid="${esc(o.order_id)}">
-        <div class="title">${esc(o.instrument)} <span class="side ${sideOf(o)}">${sideOf(o)} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></div>
+        <div class="title">${esc(o.instrument)} <span class="side ${esc(sideOf(o))}">${esc(sideOf(o))} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></div>
         <div class="pnl">${fmtP(o.instrument, o.price)}</div>
-        <div class="meta">#${esc(o.order_id)} · ${fmtT(o.create_time)}</div>
-        <div class="meta" style="text-align:right">${o.stop_loss_price ? 'SL ' + fmtP(o.instrument, o.stop_loss_price) : ''} ${o.take_profit_price ? 'TP ' + fmtP(o.instrument, o.take_profit_price) : ''}</div>
+        <div class="meta">${fmtT(o.create_time)}</div>
+        <div class="meta right">${sltpTxt(o.instrument, o)}</div>
       </li>`).join('') : '<li class="empty">Không có lệnh chờ</li>';
   }
 
+  // Trade-tab rows open the edit/close sheet on tap; history rows toggle their detail panel.
+  function toggleRow(li, key) {
+    const on = li.classList.toggle('open');
+    if (on) openRows.add(key); else openRows.delete(key);
+  }
   $('#positionList').addEventListener('click', (e) => {
     const li = e.target.closest('li[data-id]');
     if (li) positionSheet(S.positions.find((p) => String(p.position_id) === li.dataset.id));
@@ -693,6 +734,11 @@
   $('#orderList').addEventListener('click', (e) => {
     const li = e.target.closest('li[data-oid]');
     if (li) pendingSheet(S.orders.find((o) => String(o.order_id) === li.dataset.oid));
+  });
+
+  $('#dealList').addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-did]');
+    if (li) toggleRow(li, 'd' + li.dataset.did);
   });
 
   /* ---- history ---- */
@@ -738,11 +784,32 @@
     $('#histSummary').innerHTML = `<span>Lợi nhuận (${n} lệnh đóng)</span><span class="${profit >= 0 ? 'up' : 'down'}">${fmtM(profit)} ${esc(S.currency)}</span><span>Nạp/rút</span><span>${fmtM(deposit)}</span>`;
     $('#dealList').innerHTML = deals.length ? deals.map((d) => {
       const a = d.profit && d.profit.amount;
-      return `<li class="pos">
+      const open = openRows.has('d' + d.deal_id) ? ' open' : '';
+      if (d.type === 'close') {
+        // closed position: show the position's side and "open price → close price"
+        const o = openInfoFor(d, deals);
+        const side = o && o.side ? o.side : sideOf(d) === 'buy' ? 'sell' : 'buy';
+        return `<li class="pos${open}" data-did="${esc(d.deal_id)}">
+        <div class="title">${esc(d.instrument)} <span class="side ${side}">${side} ${esc(d.volume ?? '')}</span></div>
+        <div class="pnl ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined ? fmtM(a) : ''}</div>
+        <div class="meta">${o ? fmtP(d.instrument, o.price) : '—'} → ${d.price ? fmtP(d.instrument, d.price) : '—'}</div>
+        <div class="meta right">${fmtT(d.create_time)}</div>
+        <div class="more">
+          <span>Mở lúc</span><span>${o && o.time ? fmtT(o.time) : '—'}</span>
+          <span>Đóng lúc</span><span>${fmtT(d.create_time)}</span>
+          <span>Vị thế</span><span>#${esc(d.position_id || '')}</span>
+          <span>Deal</span><span>#${esc(d.deal_id)}</span>
+        </div></li>`;
+      }
+      return `<li class="pos${open}" data-did="${esc(d.deal_id)}">
         <div class="title">${esc(d.instrument || d.type)} <span class="side ${sideOf(d)}">${esc(d.type)} ${sideOf(d)} ${esc(d.volume ?? '')}</span></div>
         <div class="pnl ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined && d.type !== 'open' ? fmtM(a) : ''}</div>
-        <div class="meta">${d.price ? '@ ' + fmtP(d.instrument, d.price) : ''} · #${esc(d.deal_id)}</div>
-        <div class="meta" style="text-align:right">${fmtT(d.create_time)}</div></li>`;
+        <div class="meta">${d.price ? '@ ' + fmtP(d.instrument, d.price) : ''}</div>
+        <div class="meta right">${fmtT(d.create_time)}</div>
+        <div class="more">
+          ${d.position_id ? `<span>Vị thế</span><span>#${esc(d.position_id)}</span>` : ''}
+          <span>Deal</span><span>#${esc(d.deal_id)}</span>
+        </div></li>`;
     }).join('') : '<li class="empty">Không có giao dịch</li>';
     $('#histMore').classList.toggle('hidden', !S.hist.cursor);
   }
@@ -873,7 +940,13 @@
     const pstep = (10 ** -d).toFixed(d);
     openSheet(`
       <h3>${esc(sym)} <span class="side ${sideOf(p)} small">${sideOf(p)} ${esc(p.volume)} @ ${fmtP(sym, p.open_price)}</span></h3>
-      <p class="muted small">#${esc(p.position_id)} · Lãi/lỗ: <b id="psPnl">—</b></p>
+      <div class="sheet-info">
+        <span>Lãi/lỗ</span><span><b id="psPnl">—</b></span>
+        <span>ID</span><span>#${esc(p.position_id)}</span>
+        <span>Mở lúc</span><span>${fmtT(p.create_time)}</span>
+        <span>Swap</span><span>${esc(p.swap ?? 0)}</span>
+        <span>Phí</span><span>${esc(p.commission ?? 0)}</span>
+      </div>
       <div class="row"><label>Stop Loss ${stepper('sl', st.stop_loss_price ? fmtP(sym, st.stop_loss_price) : '', pstep)}</label>
         <label>Take Profit ${stepper('tp', st.take_profit_price ? fmtP(sym, st.take_profit_price) : '', pstep)}</label></div>
       <button class="btn ghost block" id="psModify">Lưu SL / TP</button>
@@ -927,7 +1000,10 @@
     const sym = o.instrument, d = digits(sym), pstep = (10 ** -d).toFixed(d);
     openSheet(`
       <h3>${esc(sym)} <span class="side ${sideOf(o)} small">${sideOf(o)} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></h3>
-      <p class="muted small">#${esc(o.order_id)}</p>
+      <div class="sheet-info">
+        <span>ID</span><span>#${esc(o.order_id)}</span>
+        <span>Đặt lúc</span><span>${fmtT(o.create_time)}</span>
+      </div>
       <div class="row"><label>Giá đặt ${stepper('price', fmtP(sym, o.price), pstep)}</label></div>
       <div class="row"><label>Stop Loss ${stepper('sl', o.stop_loss_price ? fmtP(sym, o.stop_loss_price) : '', pstep)}</label>
         <label>Take Profit ${stepper('tp', o.take_profit_price ? fmtP(sym, o.take_profit_price) : '', pstep)}</label></div>
