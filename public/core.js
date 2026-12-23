@@ -1,14 +1,26 @@
 /* WebTrader core – shared by the mobile UI (app.js) and the desktop UI (desktop.js).
- * Owns: state, API calls, login/boot, browser WebSocket, ticks/events, P/L maths, trading actions.
- * UIs plug in via WT.hooks: start, tick, render, account, status. */
+ * Owns: state, API calls, login, the WebSocket to our server, P/L, trading actions, history.
+ * The UIs and chart.js listen with WT.on(event, fn):
+ *   start        logged in: draw the first screen
+ *   price(t)     every price, as it arrives
+ *   frame(syms)  once per animation frame: the symbols with a new price since the last one
+ *   render       positions or orders changed
+ *   account      balance, equity or margin changed
+ *   specs        symbol specs arrived: decimals and P/L are known now
+ *   status       connection to our server or to Exness changed
+ *   resume       prices are flowing again after a break, or this page is back on screen: some may have been missed
+ *   busy         a trading request went out or was answered, see isBusy() */
 (() => {
   'use strict';
+  const C = window.WTCalc;
+  const { fmtM, sideOf } = C;
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  /** Write to the page only when the text is different: prices repeat far more often than they change. */
+  const setText = (el, txt) => { if (el.textContent !== txt) el.textContent = txt; };
+  const setClass = (el, cls) => { if (el.className !== cls) el.className = cls; };
 
-  const TFS = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1', 'MN'];
-  const TF_SEC = { S1: 1, S5: 5, S15: 15, M1: 60, M3: 180, M5: 300, M10: 600, M15: 900, M30: 1800, H1: 3600, H2: 7200, H4: 14400, D1: 86400, W1: 604800, MN: 2592000 };
   const TZ = -new Date().getTimezoneOffset() * 60; // shift chart to local time
   const LS = {
     get: (k, d) => { try { return JSON.parse(localStorage.getItem('wt.' + k)) ?? d; } catch { return d; } },
@@ -27,38 +39,56 @@
     positions: [],
     acct: null, // {balance, equity, used_margin, leverage?}
     view: 'quotes',
-    chart: { sym: LS.get('chartSym', ''), tf: LS.get('chartTf', 'M15'), api: null, series: null, bars: [], lines: [], loadingOlder: false, noMore: false },
+    chart: { sym: LS.get('chartSym', ''), tf: LS.get('chartTf', 'M15'), api: null, series: null, bars: [] },
     ws: null,
-    wsRetry: 0,
-    upstream: null,
-    hist: { days: 1, cursor: null, items: [] },
-    ct: { mode: LS.get('ctMode', 'market'), price: null, line: null }, // chart trade bar
+    upstream: null, // state of the server's own streams to Exness, null while we are not connected to the server
+    live: false, // prices are flowing
+    hist: { days: 1, deals: [], opens: new Map(), truncated: false },
   };
+  if (!C.TFS.includes(S.chart.tf)) S.chart.tf = 'M15';
 
-  const noop = () => {};
-  const hooks = { start: noop, tick: noop, render: noop, account: noop, status: noop };
+  const listeners = {};
+  const on = (name, fn) => { (listeners[name] ||= []).push(fn); };
+  const emit = (name, arg) => { for (const fn of listeners[name] || []) fn(arg); };
 
   /* ------------------------------------------------------------ api */
-  async function api(method, url, body) {
-    const res = await fetch(url, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined,
-      credentials: 'same-origin',
-    });
-    let data = null;
-    try { data = await res.json(); } catch { /* empty */ }
-    if (res.status === 401 && url !== '/api/login') { showLogin(); throw new Error('Phiên đăng nhập hết hạn'); }
+  async function api(method, url, body, ms = 30e3) {
+    const changes = method !== 'GET';
+    const noAnswer = () => Object.assign(
+      new Error(changes ? 'Mất kết nối khi đang gửi, chưa rõ kết quả. Đang tải lại danh sách lệnh' : 'Không kết nối được server'),
+      { offline: true, unknown: changes },
+    );
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        credentials: 'same-origin',
+        signal: AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined,
+      });
+    } catch { throw noAnswer(); }
+    let data = null, whole = true;
+    try { data = await res.json(); } catch { whole = false; }
+    if (res.status === 401 && url !== '/api/login') {
+      showLogin('Phiên đăng nhập hết hạn');
+      throw Object.assign(new Error('Phiên đăng nhập hết hạn'), { status: 401 });
+    }
     if (res.status === 404 && !(data && data.error)) {
       throw new Error('Server đang chạy bản cũ (không có API này). Hãy khởi động lại server: Ctrl+C rồi npm start');
     }
     if (!res.ok) {
-      const e = new Error((data && data.error) || `HTTP ${res.status}`);
-      e.data = data;
-      throw e;
+      // no JSON: the answer came from a proxy in between, so nobody knows what the server did
+      if (!data && res.status >= 500) throw noAnswer();
+      throw Object.assign(new Error((data && data.error) || `HTTP ${res.status}`), { status: res.status, unknown: Boolean(data && data.unknown) });
     }
+    if (!whole) throw noAnswer(); // broke off half-way, or not our server at all (login page of a public Wi-Fi)
     return data;
   }
+
+  // Sent now, while the chart library and the UI are still loading.
+  let bootReq = api('GET', '/api/boot');
+  bootReq.catch(() => {}); // boot() looks at it
 
   function toast(msg, kind = '') {
     const el = document.createElement('div');
@@ -68,74 +98,91 @@
     setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3500);
   }
 
-  /* ------------------------------------------------------------ formatting */
+  /* ------------------------------------------------------------ symbol specs, prices as text */
   function digits(sym) {
     const c = S.conds.get(sym);
     if (c && Number.isFinite(c.point_digits)) return c.point_digits;
     const t = S.ticks.get(sym);
-    if (t) { const s = String(t.bid); return s.includes('.') ? Math.min(s.split('.')[1].length, 6) : 0; }
-    return 5;
+    return t ? C.decimals(t.bid) : 5;
   }
   const fmtP = (sym, v) => (v === undefined || v === null || v === '' ? '—' : Number(v).toFixed(digits(sym)));
-  const fmtM = (v) => (v === undefined || v === null || isNaN(v) ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
-  const fmtT = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString('vi-VN', { hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
-  const sideOf = (o) => (o.direction || o.side || '').toLowerCase();
 
-  function priceHtml(sym, v) {
-    if (v === undefined) return '—';
-    const s = fmtP(sym, v);
-    const d = digits(sym);
-    if (d >= 3) {
-      // emphasise the big figure, superscript the last digit
-      const head = s.slice(0, -3), big = s.slice(-3, -1), last = s.slice(-1);
-      return `<small>${head}</small>${big}<sup>${last}</sup>`;
+  const waiting = new Map(); // symbol → { p, done } while its specs are on the way
+  let toAsk = [];
+  /** Specs of a symbol, or null if they cannot be loaded. Symbols asked for together go out in one request. */
+  function cond(sym) {
+    if (S.conds.has(sym)) return Promise.resolve(S.conds.get(sym));
+    let w = waiting.get(sym);
+    if (!w) {
+      w = {};
+      w.p = new Promise((r) => { w.done = r; });
+      waiting.set(sym, w);
+      if (toAsk.push(sym) === 1) setTimeout(askSpecs);
     }
-    return s;
+    return w.p;
   }
-
-  function fmtDur(ms) {
-    let s = Math.max(0, Math.floor(ms / 1000));
-    const d = Math.floor(s / 86400); s %= 86400;
-    const h = Math.floor(s / 3600); s %= 3600;
-    const m = Math.floor(s / 60); s %= 60;
-    const p2 = (n) => String(n).padStart(2, '0');
-    if (d) return `${d}d ${p2(h)}:${p2(m)}`;
-    if (h) return `${h}:${p2(m)}:${p2(s)}`;
-    return `${p2(m)}:${p2(s)}`;
+  async function askSpecs() {
+    let left = toAsk;
+    toAsk = [];
+    while (left.length) {
+      const asked = left.slice(0, 100), rest = left.slice(100);
+      let late = [];
+      try {
+        const r = await api('GET', `/api/conditions?syms=${encodeURIComponent(asked.join(','))}`);
+        addSpecs(r.conditions);
+        late = r.pending; // Exness has not answered for these yet: ask again
+      } catch { /* they get null, the next cond() tries again */ }
+      for (const sym of asked) {
+        if (late.includes(sym)) continue;
+        const w = waiting.get(sym);
+        waiting.delete(sym);
+        w.done(S.conds.get(sym) || null);
+      }
+      left = [...late, ...rest];
+    }
   }
-
-  async function cond(sym) {
-    if (S.conds.has(sym)) return S.conds.get(sym);
-    try {
-      const c = await api('GET', `/api/conditions/${encodeURIComponent(sym)}`);
-      c.point_digits = Number(c.point_digits);
-      S.conds.set(sym, c);
-      return c;
-    } catch { return null; }
+  function storeSpecs(map) {
+    for (const [sym, c] of Object.entries(map || {})) S.conds.set(sym, { ...c, point_digits: Number(c.point_digits) });
+  }
+  function addSpecs(map) {
+    if (!map || !Object.keys(map).length) return;
+    storeSpecs(map);
+    resubscribe(); // conversion pairs for P/L are known now
+    emit('specs');
   }
 
   /* ------------------------------------------------------------ boot / login */
+  let started = false;
   async function boot() {
     bindLogin();
-    const cfg = await fetch('/api/config').then((r) => r.json()).catch(() => ({}));
-    $('#appPassRow').classList.toggle('hidden', !cfg.needsAppPassword);
-    $('#serverCredNote').classList.toggle('hidden', !cfg.serverCredentials);
-    if (cfg.defaultGateway) $('[name=gatewayUrl]').placeholder = cfg.defaultGateway;
-    const saved = LS.get('login', {});
-    for (const k of ['apiKey', 'accountId', 'gatewayUrl', 'accessPoint']) if (saved[k]) $(`[name=${k}]`).value = saved[k];
-    try {
-      S.me = await api('GET', '/api/me');
-      startApp();
-    } catch { showLogin(); }
+    while (!S.me) {
+      try {
+        const b = await (bootReq || api('GET', '/api/boot'));
+        $('#appPassRow').classList.toggle('hidden', !b.config.needsAppPassword);
+        $('#totpRow').classList.toggle('hidden', !b.config.needsTotp);
+        $('#serverCredNote').classList.toggle('hidden', !b.config.serverCredentials);
+        if (b.config.defaultGateway) $('[name=gatewayUrl]').placeholder = b.config.defaultGateway;
+        if (S.me) return; // the form was faster
+        return b.me ? startApp(b) : showLogin();
+      } catch (e) {
+        // Server or Exness out of reach. This device may well be logged in, so keep trying; the form works meanwhile.
+        bootReq = null;
+        if (!S.me) showLogin(`${e.message}. Đang thử lại…`);
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
   }
 
-  function showLogin() {
-    if (S.ws) { S.ws.onclose = null; S.ws.close(); S.ws = null; }
+  function showLogin(msg = '') {
+    dropWs();
     $('#app').classList.add('hidden');
     $('#login').classList.remove('hidden');
+    $('#loginErr').textContent = msg;
   }
 
   function bindLogin() {
+    const saved = LS.get('login', {});
+    for (const k of ['apiKey', 'accountId', 'gatewayUrl', 'accessPoint']) if (saved[k]) $(`[name=${k}]`).value = saved[k];
     $('#loginForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(e.target));
@@ -143,14 +190,13 @@
       $('#loginBtn').disabled = true;
       $('#loginBtn').textContent = 'Đang kết nối…';
       try {
-        await api('POST', '/api/login', f);
+        const b = await api('POST', '/api/login', f, 60e3);
         LS.set('login', { apiKey: f.apiKey, accountId: f.accountId, gatewayUrl: f.gatewayUrl, accessPoint: f.accessPoint });
-        e.target.apiSecret.value = '';
-        e.target.appPassword.value = '';
-        S.me = await api('GET', '/api/me');
-        startApp();
+        for (const k of ['apiSecret', 'appPassword', 'totp']) e.target[k].value = '';
+        if (started) return location.reload(); // it may be another account: nothing of the old one may stay
+        startApp(b);
       } catch (err) {
-        $('#loginErr').textContent = err.message;
+        $('#loginErr').textContent = err.offline ? 'Không kết nối được server' : err.message;
       } finally {
         $('#loginBtn').disabled = false;
         $('#loginBtn').textContent = 'Đăng nhập';
@@ -158,10 +204,14 @@
     });
   }
 
-  async function logout() {
-    try { await api('POST', '/api/logout'); } catch { /* ignore */ }
-    S.positions = []; S.orders = []; S.ticks.clear();
-    showLogin();
+  /** @param {boolean} all every device, not just this one */
+  async function logout(all) {
+    try {
+      await api('POST', all === true ? '/api/logout-all' : '/api/logout');
+    } catch (e) {
+      if (e.status !== 401) return toast(e.offline ? 'Không kết nối được server, chưa đăng xuất' : e.message, 'err');
+    }
+    location.reload();
   }
 
   function defaultWatch(list) {
@@ -174,161 +224,241 @@
     return out.length ? out : list.slice(0, 8);
   }
 
-  function saveWatch() { LS.set(S.watchKey, S.watch); }
-
-  async function startApp() {
-    $('#login').classList.add('hidden');
-    $('#app').classList.remove('hidden');
-    S.instruments = S.me.instruments || [];
-    S.currency = (S.me.account.settings && S.me.account.settings.currency) || '';
-    const key = `watch.${S.me.account.account_id}`;
-    S.watch = (LS.get(key, null) || defaultWatch(S.instruments)).filter((i) => S.instruments.includes(i));
-    LS.set(key, S.watch);
-    S.watchKey = key;
-    if (!S.instruments.includes(S.chart.sym)) S.chart.sym = S.watch[0] || S.instruments[0] || '';
-    hooks.start();
-    connectWs();
-    refreshSnapshot();
-    S.watch.forEach(cond);
+  /** @param {string[]} list the new watchlist */
+  function setWatch(list) {
+    S.watch = list;
+    LS.set(`watch.${S.me.account.account_id}`, list);
+    list.forEach(cond);
+    resubscribe();
   }
 
-  /* ------------------------------------------------------------ websocket */
+  /** @param b answer of /api/boot or /api/login: { me, conditions, snapshot } */
+  function startApp(b) {
+    started = true;
+    S.me = b.me;
+    S.instruments = b.me.instruments || [];
+    S.currency = (b.me.account.settings && b.me.account.settings.currency) || '';
+    conv = C.converter(S.instruments);
+    storeSpecs(b.conditions);
+    if (b.snapshot) takeSnapshot(b.snapshot); // may be a few seconds old: the real one is asked for below
+    const known = new Set(S.instruments);
+    const saved = LS.get(`watch.${b.me.account.account_id}`, null);
+    if (!known.has(S.chart.sym)) S.chart.sym = '';
+    const watch = (saved || defaultWatch(S.instruments)).filter((i) => known.has(i));
+    S.chart.sym ||= watch[0] || S.instruments[0] || '';
+    $('#login').classList.add('hidden');
+    $('#app').classList.remove('hidden');
+    setWatch(watch);
+    needSpecs();
+    connectWs();
+    refreshSnapshot();
+    emit('start');
+  }
+
+  /* ------------------------------------------------------------ websocket to our server */
+  const SILENT = 25e3; // the server says something at least every 10 s
+  const AWAY = 5e3;
+  let lastMsg = 0, hiddenAt = 0, wsTimer = 0, wsRetry = 0, subbed = '', wasOpen = false, wasLive = false;
+
   function wanted() {
-    const set = new Set(S.watch);
+    const set = new Set();
     if (S.chart.sym) set.add(S.chart.sym);
-    for (const p of S.positions) set.add(p.instrument);
-    for (const o of S.orders) if (o.instrument) set.add(o.instrument);
+    for (const x of [...S.positions, ...S.orders]) if (x.instrument) set.add(x.instrument);
+    for (const sym of S.watch) set.add(sym);
     // conversion pairs for P/L in account currency
     for (const sym of [...set]) {
-      const c = S.conds.get(sym);
-      const q = c && (c.quote_currency || '');
-      if (q && S.currency && q !== S.currency) { const p = convPair(q, S.currency); if (p) set.add(p.sym); }
+      const q = (S.conds.get(sym) || {}).quote_currency;
+      const p = q && S.currency && q !== S.currency && conv.pair(q, S.currency);
+      if (p) set.add(p.sym);
     }
     return [...set];
   }
-
   function resubscribe() {
-    if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ type: 'subscribe', instruments: wanted() }));
-  }
-
-  function setConnDot(m) {
-    const dot = $('#connDot');
-    if (!dot) return;
-    if (!m) { dot.className = 'dot'; return; }
-    const n = (m.ticks === 'open') + (m.events === 'open');
-    dot.className = `dot ${n === 2 ? 'ok' : n === 1 ? 'half' : ''}`;
-    dot.title = `ticks: ${m.ticks}, events: ${m.events}`;
+    if (!S.ws || S.ws.readyState !== 1) return;
+    const msg = JSON.stringify({ type: 'subscribe', instruments: wanted(), batch: true });
+    if (msg !== subbed) S.ws.send((subbed = msg));
   }
 
   function connectWs() {
-    if (S.ws) return;
+    clearTimeout(wsTimer);
+    if (S.ws || !S.me) return;
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+    let opened = false;
     S.ws = ws;
-    ws.onopen = () => { S.wsRetry = 0; resubscribe(); };
+    lastMsg = Date.now();
+    ws.onopen = () => {
+      opened = true;
+      lastMsg = Date.now();
+      subbed = '';
+      resubscribe();
+      if (wasOpen) refreshSnapshot(); // trades may have been missed meanwhile
+      wasOpen = true;
+    };
     ws.onmessage = (ev) => {
+      lastMsg = Date.now();
+      wsRetry = 0;
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
-      if (m.t === 'tick') onTick(m.d);
+      if (m.t === 'ticks') onPrices(m.d);
       else if (m.t === 'event') onEvent(m.d);
-      else if (m.t === 'status') {
-        S.upstream = m;
-        setConnDot(m);
-        hooks.status(m);
-      } else if (m.t === 'error') toast(`Stream ${m.where}: HTTP ${m.status} ${m.message || ''}`, 'err');
+      else if (m.t === 'status') onStatus(m);
+      else if (m.t === 'error') toast(`Stream ${m.where}: HTTP ${m.status} ${m.message || ''}`, 'err');
     };
     ws.onclose = (ev) => {
       S.ws = null;
-      setConnDot(null);
-      if (ev.code === 4001) return showLogin();
-      const d = Math.min(15000, 500 * 2 ** S.wsRetry++);
-      setTimeout(() => { if (!$('#app').classList.contains('hidden')) connectWs(); }, d);
+      onStatus(null);
+      if (ev.code === 4001) return showLogin('Phiên đăng nhập hết hạn');
+      if (!opened) checkSession();
+      wsTimer = setTimeout(connectWs, Math.min(15000, 500 * 2 ** wsRetry++));
     };
   }
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !$('#app').classList.contains('hidden')) {
-      connectWs();
-      refreshSnapshot();
-    }
-  });
+  /** Let go of the connection without waiting for it to notice that it is dead. */
+  function dropWs() {
+    clearTimeout(wsTimer);
+    const ws = S.ws;
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.close();
+    S.ws = null;
+    onStatus(null);
+  }
+  const reconnect = () => { dropWs(); connectWs(); };
+  const inApp = () => S.me && !$('#app').classList.contains('hidden');
 
-  /* ------------------------------------------------------------ ticks */
-  function onTick(t) {
-    const prev = S.ticks.get(t.instrument);
-    if (prev) S.prevBid.set(t.instrument, prev.bid);
-    S.ticks.set(t.instrument, t);
-    hooks.tick(t);
-    updateTitle();
+  // A browser does not say why it could not open a WebSocket: find out whether we are still logged in.
+  async function checkSession() {
+    try {
+      const b = await api('GET', '/api/boot');
+      if (!b.me) showLogin('Phiên đăng nhập hết hạn');
+    } catch { /* offline: connectWs keeps trying */ }
+  }
+
+  setInterval(() => { if (S.ws && Date.now() - lastMsg > SILENT) reconnect(); }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (!inApp()) return;
+    if (Date.now() - lastMsg > AWAY) reconnect(); // back from a locked phone: this connection is most likely dead
+    else if (Date.now() - hiddenAt > AWAY) emit('resume'); // it survived, but prices were dropped if the page slept
+    refreshSnapshot();
+  });
+  window.addEventListener('online', () => { if (inApp() && Date.now() - lastMsg > AWAY) reconnect(); });
+
+  function onStatus(m) {
+    const live = Boolean(m) && m.ticks === 'open';
+    const back = live && !S.live && wasLive;
+    S.upstream = m;
+    S.live = live;
+    wasLive ||= live;
+    const dot = $('#connDot');
+    const n = m ? (m.ticks === 'open') + (m.events === 'open') : 0;
+    dot.className = `dot ${n === 2 ? 'ok' : n === 1 ? 'half' : ''}`;
+    dot.title = m ? `ticks: ${m.ticks}, events: ${m.events}` : 'Mất kết nối server, đang nối lại…';
+    document.body.classList.toggle('stale', !live);
+    emit('status');
+    if (back) emit('resume');
+  }
+
+  /* ------------------------------------------------------------ prices */
+  const todo = { syms: new Set(), render: false, account: false };
+  let frame = 0;
+  /** Page updates wait for the next animation frame, so a burst of messages costs one redraw. */
+  function soon(what) {
+    if (what) todo[what] = true;
+    frame ||= requestAnimationFrame(() => {
+      const syms = new Set(todo.syms), { render, account } = todo;
+      frame = 0;
+      todo.syms.clear();
+      todo.render = todo.account = false;
+      if (render) emit('render');
+      if (render || account) emit('account');
+      if (syms.size) emit('frame', syms);
+    });
+  }
+
+  function onPrices(list) {
+    for (const t of list) {
+      const prev = S.ticks.get(t.instrument);
+      if (prev) S.prevBid.set(t.instrument, prev.bid);
+      S.ticks.set(t.instrument, t);
+      todo.syms.add(t.instrument);
+      emit('price', t);
+      if (t.instrument === S.chart.sym) updateTitle();
+    }
+    soon();
   }
 
   // Browser tab title like the Exness terminal: "XAU/USD Giá mua 3,659.762" for the chart's symbol.
+  // Written as prices arrive and not per frame: a tab in the background has no frames.
   const BASE_TITLE = document.title;
   const pairName = (sym) => { const m = /^([A-Z]{3})([A-Z]{3})/.exec(sym || ''); return m ? `${m[1]}/${m[2]}` : sym; };
   function updateTitle() {
-    const sym = S.chart.sym, t = sym && S.ticks.get(sym);
-    const d = digits(sym);
-    const title = t
-      ? `${pairName(sym)} Giá mua ${Number(t.bid).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`
-      : BASE_TITLE;
+    const sym = S.chart.sym, t = S.ticks.get(sym);
+    const title = t ? `${pairName(sym)} Giá mua ${C.fmtFixed(Number(t.bid), digits(sym))}` : BASE_TITLE;
     if (document.title !== title) document.title = title;
   }
 
-  /* ------------------------------------------------------------ events */
+  /* ------------------------------------------------------------ positions and orders */
   const CLOSED = new Set(['closed', 'filled', 'cancelled', 'canceled', 'rejected', 'expired', 'deleted']);
-  let snapTimer = null;
+  let snapTimer = 0, snapReq = null, changes = 0;
+  const doneOps = new Set(); // operations whose result has arrived as an event
+
+  let byId = null;
+  /** Lookups by id, rebuilt after every change of S.positions / S.orders. */
+  function index() {
+    if (byId) return byId;
+    byId = { pos: new Map(), ord: new Map(), sltp: new Map() };
+    for (const p of S.positions) byId.pos.set(String(p.position_id), p);
+    for (const o of S.orders) {
+      byId.ord.set(String(o.order_id), o);
+      if (C.isSltp(o) && !byId.sltp.has(String(o.position_id))) byId.sltp.set(String(o.position_id), o);
+    }
+    return byId;
+  }
+  const posById = (id) => index().pos.get(String(id));
+  const orderById = (id) => index().ord.get(String(id));
+  const pendingOrders = () => S.orders.filter((o) => !C.isSltp(o));
+  function sltpOf(p) {
+    const o = index().sltp.get(String(p.position_id));
+    return {
+      order: o,
+      stop_loss_price: p.stop_loss_price ?? (o && o.stop_loss_price),
+      take_profit_price: p.take_profit_price ?? (o && o.take_profit_price),
+    };
+  }
+
   function onEvent(e) {
     if (!e || !e.event_type) return;
-    if (e.event_type === 'trading_state_snapshot') {
-      applySnapshot(e.payload);
-    } else if (e.event_type === 'transaction_event') {
-      const p = e.payload || {};
-      merge('positions', 'position_id', p.positions);
-      merge('orders', 'order_id', p.orders);
-      if (p.account_state) S.acct = { ...S.acct, ...p.account_state };
-      if (e.status && e.status !== 'success') {
-        toast(`Lệnh bị từ chối: ${e.error_message || e.status}${e.description ? ' – ' + e.description : ''}`, 'err');
-      } else if (Array.isArray(p.deals)) {
-        for (const d of p.deals) {
-          const prof = d.profit && d.profit.amount;
-          toast(`${(d.type || '').toUpperCase()} ${sideOf(d)} ${d.volume || ''} ${d.instrument || ''} @ ${d.price || ''}${prof && d.type !== 'open' ? ` → ${prof}` : ''}`, 'ok');
-        }
+    const p = e.payload || {};
+    if (e.event_type === 'account_state_event') {
+      S.acct = { ...S.acct, ...p.account_state };
+      soon('account');
+      return;
+    }
+    if (e.event_type !== 'trading_state_snapshot' && e.event_type !== 'transaction_event') return;
+    changes++;
+    if (e.event_type === 'trading_state_snapshot') return applySnapshot(p);
+
+    if (e.operation_id) {
+      const op = String(e.operation_id);
+      doneOps.add(op);
+      if (doneOps.size > 200) doneOps.delete(doneOps.values().next().value);
+      for (const [key, id] of unsettled) if (id === op) unsettled.delete(key);
+    }
+    merge('positions', 'position_id', p.positions);
+    merge('orders', 'order_id', p.orders);
+    byId = null;
+    if (p.account_state) S.acct = { ...S.acct, ...p.account_state };
+    if (e.status && e.status !== 'success') {
+      toast(`Lệnh bị từ chối: ${e.error_message || e.status}${e.description ? ' – ' + e.description : ''}`, 'err');
+    } else if (Array.isArray(p.deals)) {
+      for (const d of p.deals) {
+        const prof = d.profit && d.profit.amount;
+        toast(`${(d.type || '').toUpperCase()} ${sideOf(d)} ${d.volume || ''} ${d.instrument || ''} @ ${d.price || ''}${prof && d.type !== 'open' ? ` → ${prof}` : ''}`, 'ok');
       }
-      clearTimeout(snapTimer);
-      snapTimer = setTimeout(refreshSnapshot, 1500); // reconcile
-      hooks.render();
-    } else if (e.event_type === 'account_state_event') {
-      S.acct = { ...S.acct, ...(e.payload && e.payload.account_state) };
-      hooks.account();
     }
-  }
-
-  // Open price/time/side of every position we have seen, kept in localStorage, so the history can show
-  // "open → close" even when the opening deal is older than the loaded history range.
-  const OPEN_MAX = 2000;
-  function rememberOpen(list) {
-    if (!Array.isArray(list) || !list.length) return;
-    const m = LS.get('openInfo', {});
-    let changed = false;
-    for (const p of list) {
-      const id = p && p.position_id;
-      if (!id || !(Number(p.open_price) > 0) || m[id]) continue;
-      m[id] = { price: p.open_price, time: p.create_time, side: sideOf(p), vol: p.initial_volume || p.volume };
-      changed = true;
-    }
-    if (!changed) return;
-    const keys = Object.keys(m);
-    if (keys.length > OPEN_MAX) for (const k of keys.slice(0, keys.length - OPEN_MAX)) delete m[k];
-    LS.set('openInfo', m);
-  }
-
-  // Open info for a deal's position: the 'open' deal in `deals` if loaded, else what rememberOpen saved.
-  function openInfoFor(deal, deals) {
-    const id = deal && deal.position_id;
-    if (!id) return null;
-    const o = deals.find((d) => d.type === 'open' && String(d.position_id) === String(id));
-    if (o) return { price: o.price, time: o.create_time, side: sideOf(o), vol: o.volume };
-    const live = S.positions.find((p) => String(p.position_id) === String(id));
-    if (live) return { price: live.open_price, time: live.create_time, side: sideOf(live), vol: live.volume };
-    return LS.get('openInfo', {})[id] || null;
+    needSpecs();
+    snapshotIn(1500); // reconcile
+    soon('render');
   }
 
   function merge(key, idKey, items) {
@@ -344,78 +474,91 @@
     }
   }
 
-  function applySnapshot(p) {
-    if (!p) return;
+  function takeSnapshot(p) {
     S.orders = p.orders || [];
     S.positions = p.positions || [];
+    byId = null;
     rememberOpen(S.positions);
     if (p.account_state) S.acct = { ...S.acct, ...p.account_state };
-    [...new Set([...S.positions, ...S.orders].map((x) => x.instrument).filter(Boolean))].forEach(cond);
+  }
+  function applySnapshot(p) {
+    if (!p) return;
+    takeSnapshot(p);
+    needSpecs();
+    soon('render');
+  }
+  function snapshotIn(ms) {
+    clearTimeout(snapTimer);
+    snapTimer = setTimeout(refreshSnapshot, ms);
+  }
+  function refreshSnapshot() {
+    const n = changes;
+    return (snapReq ||= api('GET', '/api/snapshot')
+      .then((p) => {
+        if (n === changes) applySnapshot(p);
+        else snapshotIn(1500); // a trade came in meanwhile: this one is older
+      })
+      .catch((e) => console.warn(e.message))
+      .finally(() => { snapReq = null; }));
+  }
+  /** Specs and prices for everything we hold. */
+  function needSpecs() {
+    for (const { instrument } of [{ instrument: S.chart.sym }, ...S.positions, ...S.orders]) if (instrument) cond(instrument);
     resubscribe();
-    hooks.render();
   }
 
-  async function refreshSnapshot() {
-    try { applySnapshot(await api('GET', '/api/snapshot')); } catch (e) { if (e.message) console.warn(e); }
+  // Open price/time/side of every position we have seen, kept in localStorage, so the history can show
+  // "open → close" even when the opening deal is older than the loaded history range.
+  const OPEN_MAX = 2000;
+  let opened = LS.get('openInfo', {});
+  function rememberOpen(list) {
+    if (!Array.isArray(list)) return;
+    const add = list.filter((p) => p && p.position_id && Number(p.open_price) > 0 && !opened[p.position_id]);
+    if (!add.length) return;
+    opened = LS.get('openInfo', {}); // another tab may have added some
+    for (const p of add) opened[p.position_id] = { price: p.open_price, time: p.create_time, side: sideOf(p), vol: p.initial_volume || p.volume };
+    const keys = Object.keys(opened);
+    for (const k of keys.slice(0, Math.max(0, keys.length - OPEN_MAX))) delete opened[k];
+    LS.set('openInfo', opened);
   }
 
   /* ------------------------------------------------------------ P/L */
-  function suffixOf(sym) {
-    // e.g. EURUSDm -> 'm'
-    const m = /^[A-Z]{6}(.*)$/.exec(sym);
-    return m ? m[1] : '';
-  }
-  function convPair(from, to) {
-    const sfx = new Set(['', ...S.instruments.map(suffixOf)]);
-    for (const s of sfx) {
-      if (S.instruments.includes(from + to + s)) return { sym: from + to + s, inv: false };
-      if (S.instruments.includes(to + from + s)) return { sym: to + from + s, inv: true };
-    }
-    return null;
-  }
-  function convert(amount, from, to) {
-    if (!from || !to || from === to) return amount;
-    const p = convPair(from, to);
-    const t = p && S.ticks.get(p.sym);
-    if (!t) return NaN;
-    return p.inv ? amount / ((t.bid + t.ask) / 2) : amount * ((t.bid + t.ask) / 2);
-  }
-  function posPnl(p) {
-    const t = S.ticks.get(p.instrument);
+  let conv = C.converter([]);
+  const tickOf = (sym) => S.ticks.get(sym);
+
+  /** Result in account currency if position p is closed at price `px`. NaN while specs or prices are missing. */
+  function pnlAt(p, px) {
     const c = S.conds.get(p.instrument);
-    if (!t || !c) return NaN;
-    const vol = Number(p.volume), open = Number(p.open_price), cs = Number(c.contract_size || 1);
-    const diff = sideOf(p) === 'buy' ? t.bid - open : open - t.ask;
-    const raw = diff * vol * cs;
-    return convert(raw, c.quote_currency, S.currency);
+    if (!c) return NaN;
+    return conv.convert(C.rawPnl(sideOf(p), Number(p.open_price), px, Number(p.volume), Number(c.contract_size || 1)), c.quote_currency, S.currency, tickOf);
   }
+  /** What closing position p would pay right now: a buy closes at bid, a sell at ask. */
+  const closePx = (p) => { const t = S.ticks.get(p.instrument); return t && (sideOf(p) === 'buy' ? t.bid : t.ask); };
+  const posPnl = (p) => { const px = closePx(p); return px === undefined ? NaN : pnlAt(p, px); };
 
   // Floating P/L: live sum per tick when every position is priced, else equity - balance.
   function floatingPnl() {
     if (!S.positions.length) return null;
-    const vals = S.positions.map(posPnl);
-    if (vals.every((v) => !isNaN(v))) return vals.reduce((a, v) => a + v, 0);
+    const sum = S.positions.reduce((a, p) => a + posPnl(p), 0);
+    if (!isNaN(sum)) return sum;
     const a = S.acct || {};
     const fl = Number(a.equity) - Number(a.balance);
     return isNaN(fl) ? null : fl;
   }
 
-  function accountSummary() {
+  /** [label, value] rows of the account summary. */
+  function accountRows() {
     const a = S.acct || {};
-    const bal = Number(a.balance), eq = Number(a.equity), mg = Number(a.used_margin);
-    return { bal, eq, mg, free: eq - mg, lvl: mg > 0 ? (eq / mg) * 100 : NaN };
+    const eq = Number(a.equity), mg = Number(a.used_margin);
+    return [
+      ['Số dư', fmtM(a.balance)],
+      ['Vốn (equity)', fmtM(eq)],
+      ['Ký quỹ', fmtM(mg)],
+      ['Ký quỹ tự do', fmtM(eq - mg)],
+      ['Mức ký quỹ', mg > 0 && !isNaN(eq) ? `${((eq / mg) * 100).toFixed(2)}%` : '—'],
+    ];
   }
-
-  function sltpOf(p) {
-    const o = S.orders.find((x) => (x.order_type === 'sltp' || x.type === 'sltp') && String(x.position_id) === String(p.position_id));
-    return {
-      order: o,
-      stop_loss_price: p.stop_loss_price ?? (o && o.stop_loss_price),
-      take_profit_price: p.take_profit_price ?? (o && o.take_profit_price),
-    };
-  }
-
-  const pendingOrders = () => S.orders.filter((o) => o.order_type !== 'sltp' && o.type !== 'sltp');
+  const leverageText = (v) => (!v ? '' : Number(v) >= 1e6 ? 'Không giới hạn' : `1:${v}`);
 
   // Breakeven: SL = open price. Only valid while the position is in profit
   // (buy: bid > open, sell: ask < open) and SL isn't already at/beyond BE.
@@ -426,280 +569,199 @@
       const open = Number(p.open_price), cur = Number(sltpOf(p).stop_loss_price);
       const buy = sideOf(p) === 'buy';
       if (buy ? !(t.bid > open) : !(t.ask < open)) return false;
-      if (cur && (buy ? cur >= open : cur <= open)) return false;
-      return true;
+      return !(cur && (buy ? cur >= open : cur <= open));
     });
   }
 
-  /* ------------------------------------------------------------ trading actions */
-  // Fallback if the transaction_event doesn't arrive: poll operation status.
-  function watchOp(ack) {
-    if (!ack || !ack.operation_id) return;
-    setTimeout(async () => {
-      try {
-        const s = await api('GET', `/api/operations/${encodeURIComponent(ack.operation_id)}`);
-        if (s.status === 'rejected' || s.status === 'failed') toast(`Thất bại: ${s.error_message || s.status}${s.description ? ' – ' + s.description : ''}`, 'err');
-        if (s.status !== 'pending') refreshSnapshot();
-      } catch { /* ignore */ }
-    }, 4000);
-  }
-
-  async function sendMarket(body) {
-    if (!(Number(body.volume) > 0)) { toast('Khối lượng không hợp lệ', 'err'); return false; }
-    try {
-      const r = await api('POST', '/api/positions', body);
-      toast(`Đã gửi ${body.side.toUpperCase()} ${body.volume} ${body.instrument}…`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  async function sendPending(body) {
-    if (!(Number(body.volume) > 0)) { toast('Khối lượng không hợp lệ', 'err'); return false; }
-    if (!(Number(body.price) > 0)) { toast('Nhập giá đặt', 'err'); return false; }
-    try {
-      const r = await api('POST', '/api/orders', body);
-      toast(`Đã gửi ${body.side.toUpperCase()} ${body.type.toUpperCase()} ${body.volume} ${body.instrument} @ ${body.price}`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  // Set SL/TP of an open position. Pass undefined to leave a value unchanged, null/'' to remove.
-  async function setPositionSlTp(p, sl, tp) {
-    const st = sltpOf(p);
-    const norm = (v) => (v === undefined ? undefined : v === null || v === '' ? null : String(v));
-    const body = {};
-    if (sl !== undefined) body.stop_loss_price = norm(sl);
-    if (tp !== undefined) body.take_profit_price = norm(tp);
-    try {
-      let r;
-      if (st.order) r = await api('PATCH', `/api/orders/${encodeURIComponent(st.order.order_id)}`, body);
-      else {
-        if (!body.stop_loss_price && !body.take_profit_price) throw new Error('Nhập SL hoặc TP');
-        r = await api('POST', '/api/orders', { type: 'sltp', position_id: p.position_id, ...body });
-      }
-      toast(`Đã gửi sửa SL/TP #${p.position_id}`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  async function modifyPending(o, body) {
-    try {
-      const r = await api('PATCH', `/api/orders/${encodeURIComponent(o.order_id)}`, body);
-      toast(`Đã gửi sửa lệnh #${o.order_id}`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  async function cancelPending(o) {
-    try {
-      const r = await api('DELETE', `/api/orders/${encodeURIComponent(o.order_id)}`);
-      toast(`Đã gửi huỷ lệnh #${o.order_id}`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  async function closePosition(p, volume) {
-    const full = !volume || Number(volume) >= Number(p.volume);
-    const q = new URLSearchParams({ instrument: p.instrument, direction: sideOf(p) });
-    if (!full) q.set('volume', String(volume));
-    try {
-      const r = await api('DELETE', `/api/positions/${encodeURIComponent(p.position_id)}?${q}`);
-      toast(`Đã gửi đóng #${p.position_id}${full ? '' : ' (' + volume + ')'}`);
-      watchOp(r);
-      return true;
-    } catch (e) { toast(e.message, 'err'); return false; }
-  }
-
-  async function bulkRun(body) {
-    const r = await api('POST', '/api/bulk', body);
-    const ok = r.results.filter((x) => x.ok).length;
-    const bad = r.results.filter((x) => !x.ok);
-    toast(`Đã gửi ${ok}/${r.results.length} yêu cầu`, bad.length ? '' : 'ok');
-    bad.slice(0, 3).forEach((x) => toast(`#${x.id}: ${x.error}`, 'err'));
-    setTimeout(refreshSnapshot, 2000);
-    return r;
-  }
-  const bulkClose = (pos, orders = []) => bulkRun({
-    close: pos.map((p) => ({ id: p.position_id, instrument: p.instrument, direction: sideOf(p) })),
-    cancel: orders.map((o) => o.order_id),
-  });
-  const bulkBe = (list) => bulkRun({
-    sl: list.map((p) => {
-      const st = sltpOf(p);
-      return { position_id: p.position_id, order_id: st.order && st.order.order_id, stop_loss_price: fmtP(p.instrument, p.open_price) };
-    }),
-  });
-
-  /* ------------------------------------------------------------ candles */
-  const toBar = (c) => ({ time: Math.floor(Date.parse(c.time) / 1000) + TZ, open: c.open, high: c.high, low: c.low, close: c.close });
-  function dedupe(bars) {
-    bars.sort((a, b) => a.time - b.time);
-    return bars.filter((b, i) => i === 0 || b.time !== bars[i - 1].time);
-  }
-  async function loadCandles(sym, tf, toIso) {
-    const q = `instrument=${encodeURIComponent(sym)}&timeframe=${tf}&count=500${toIso ? `&to=${encodeURIComponent(toIso)}` : ''}`;
-    const r = await api('GET', `/api/candles?${q}`);
-    return dedupe((r.candles || []).map(toBar));
-  }
-  // Update/append the last bar from a tick (bid). Returns the bar to pass to series.update().
-  function applyTickToBars(bars, tf, t) {
-    if (!bars.length) return null;
-    const sec = TF_SEC[tf];
-    const ts = Math.floor(Date.parse(t.timestamp) / 1000) + TZ;
-    const last = bars[bars.length - 1];
-    const px = t.bid;
-    if (sec < 86400 && ts >= last.time + sec) {
-      const bar = { time: ts - (ts % sec), open: px, high: px, low: px, close: px };
-      bars.push(bar);
-      return bar;
-    }
-    last.close = px; last.high = Math.max(last.high, px); last.low = Math.min(last.low, px);
-    return last;
-  }
-  function nextCloseMs(tf, bars, now = Date.now()) {
-    const sec = TF_SEC[tf];
-    if (tf === 'MN') { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); }
-    if (tf === 'W1') {
-      const last = bars[bars.length - 1];
-      let t = last ? (last.time - TZ) * 1000 + sec * 1000 : now;
-      while (t <= now) t += sec * 1000;
-      return t;
-    }
-    return (Math.floor(now / 1000 / sec) + 1) * sec * 1000; // UTC-aligned intraday & D1
-  }
-
-  // Back to the default view: default zoom, latest bar at the right edge, price scale auto-fitted.
-  function resetChartView(ch) {
-    if (!ch.api) return;
-    ch.api.timeScale().resetTimeScale();
-    ch.api.priceScale('right').applyOptions({ autoScale: true });
-    ch.api.timeScale().scrollToRealTime();
-  }
-
-  /* ------------------------------------------------------------ SL/TP helpers (chart drag, both UIs) */
-  // Money result if price reaches `px` for position p (in account currency).
-  function pnlAt(p, px) {
-    const c = S.conds.get(p.instrument);
-    if (!c) return NaN;
-    const open = Number(p.open_price);
-    const diff = sideOf(p) === 'buy' ? px - open : open - px;
-    return convert(diff * Number(p.volume) * Number(c.contract_size || 1), c.quote_currency, S.currency);
-  }
-  // Dragging out of the entry line: which of SL/TP the new price means.
-  function entryDragKind(p, px) {
-    const open = Number(p.open_price);
-    return sideOf(p) === 'buy' ? (px < open ? 'sl' : 'tp') : (px > open ? 'sl' : 'tp');
-  }
-  function validSlTp(p, kind, px) {
-    const t = S.ticks.get(p.instrument);
-    if (!t) return true;
-    const buy = sideOf(p) === 'buy';
-    if (kind === 'sl') return buy ? px < t.bid : px > t.ask;
-    return buy ? px > t.bid : px < t.ask;
-  }
-
-  /* ------------------------------------------------------------ order-line tags */
-  // TradingView-style labels on chart lines: [volume | text | ×], right-aligned next to the price scale.
-  // items: [{ price: () => number, color, vol: string | () => string, text: () => string, cls: () => string,
-  //           fill, ink (text colour on the filled volume box), ghosts, onClose, onDown }]
-  // set(list, group): each group (e.g. order lines, order-entry preview) is replaced independently.
   const PEND_LABEL = { buy: { limit: 'Mua Giới hạn', stop: 'Mua Dừng' }, sell: { limit: 'Bán Giới hạn', stop: 'Bán Dừng' } };
   const pendLabel = (o) => {
     const t = String(o.order_type || o.type || '').toLowerCase().replace(/^.*_/, '');
     return (PEND_LABEL[sideOf(o)] || {})[t] || `${sideOf(o)} ${t}`;
   };
-  // Where the tags sit: 'right' (next to the price scale, default) or 'left' edge of the chart.
-  let tagSide = LS.get('tagSide', 'right') === 'left' ? 'left' : 'right';
-  const tagLayers = [];
-  const getTagSide = () => tagSide;
-  function setTagSide(side) {
-    tagSide = side === 'left' ? 'left' : 'right';
-    LS.set('tagSide', tagSide);
-    for (const l of tagLayers) l.update();
+
+  /* ------------------------------------------------------------ trading actions: all resolve to true when accepted */
+  const inflight = new Map(); // what is being sent → promise that ends with it
+  const unsettled = new Map(); // what was changed → the accepted operation, until its result is known
+  /** 'order' = a new market or pending order is on its way: both trade buttons wait for the answer. */
+  const isBusy = (key) => inflight.has(key);
+
+  /** Send one trading request. The same thing again while it is under way (double tap) is ignored. */
+  async function act(key, send, done) {
+    if (inflight.has(key)) return false;
+    let end;
+    inflight.set(key, new Promise((r) => { end = r; }));
+    emit('busy');
+    try {
+      const r = await send();
+      watchOp(r, key);
+      if (typeof done === 'function') done(r);
+      else toast(done);
+      return true;
+    } catch (e) {
+      toast(e.message, 'err');
+      if (e.unknown) { refreshSnapshot(); setTimeout(refreshSnapshot, 3000); }
+      return false;
+    } finally {
+      inflight.delete(key);
+      end();
+      emit('busy');
+    }
+  }
+  /**
+   * Changes to the same order go out one after the other, each when the result of the one before is known. So the
+   * last one asked for is the one that stays, and a TP set right after an SL joins it instead of making a second order.
+   */
+  async function actInTurn(key, send, done) {
+    while (inflight.has(key) || unsettled.has(key)) await (inflight.get(key) || new Promise((r) => { setTimeout(r, 50); }));
+    return act(key, send, done);
   }
 
-  function tagLayer(wrap, chart) {
-    const box = document.createElement('div');
-    box.className = 'line-tags';
-    wrap.appendChild(box);
-    let items = [];
-    const groups = {};
-    function set(list, group = 'main') {
-      groups[group] = list;
-      box.textContent = '';
-      items = Object.values(groups).flat().map((it) => {
-        // row = [ghost buttons (TP/SL not set yet)] [tag: volume | text | ×]
-        const el = document.createElement('div');
-        el.className = it.fill ? 'lrow top' : 'lrow'; // position / pending tags stay above SL/TP tags
-        el.style.setProperty('--c', it.color);
-        if (it.ink) el.style.setProperty('--ink', it.ink);
-        el.innerHTML = (it.ghosts || []).map((g, i) => `<button class="gh" data-g="${i}" style="--g:${g.color}" title="${esc(g.title || '')}">${esc(g.label)}</button>`).join('')
-          + `<div class="ltag${it.fill ? ' fill' : ''}${it.onDown ? ' drag' : ''}"><span class="v">${typeof it.vol === 'function' ? '' : esc(it.vol)}</span><span class="t"></span>${it.onClose ? '<button class="x" title="Đóng / huỷ">×</button>' : ''}</div>`;
-        const tag = el.querySelector('.ltag');
-        if (it.onClose) el.querySelector('.x').addEventListener('click', (e) => { e.stopPropagation(); it.onClose(); });
-        if (it.onDown) tag.addEventListener('pointerdown', (e) => { if (e.button === 0 && !e.target.closest('.x')) it.onDown(e); });
-        el.querySelectorAll('.gh').forEach((b) => {
-          const g = it.ghosts[Number(b.dataset.g)];
-          if (g.onDown) b.addEventListener('pointerdown', (e) => { if (e.button === 0) g.onDown(e); });
-          if (g.onClick) b.addEventListener('click', (e) => { e.stopPropagation(); g.onClick(); });
-        });
-        box.appendChild(el);
-        return { ...it, el, tEl: el.querySelector('.t'), vEl: el.querySelector('.v'), txt: null, vt: null, cl: null, y: null };
-      });
-      update();
+  // The result normally arrives as a transaction_event within moments. If it does not, ask for it.
+  function watchOp(ack, key) {
+    const op = ack && ack.operation_id && String(ack.operation_id);
+    if (!op || doneOps.has(op)) return;
+    unsettled.set(key, op);
+    setTimeout(async () => {
+      if (doneOps.has(op)) return;
+      try {
+        const s = await api('GET', `/api/operations/${encodeURIComponent(op)}`);
+        if (s.status === 'rejected' || s.status === 'failed') toast(`Thất bại: ${s.error_message || s.status}${s.description ? ' – ' + s.description : ''}`, 'err');
+        if (s.status !== 'pending') await refreshSnapshot();
+      } catch { /* ignore */ }
+      if (unsettled.get(key) === op) unsettled.delete(key);
+    }, 4000);
+  }
+
+  function badInput(body, needPrice) {
+    if (!(Number(body.volume) > 0)) return 'Khối lượng không hợp lệ';
+    return needPrice && !(Number(body.price) > 0) ? 'Nhập giá đặt' : '';
+  }
+  async function sendMarket(body) {
+    const bad = badInput(body);
+    if (bad) { toast(bad, 'err'); return false; }
+    return act('order', () => api('POST', '/api/positions', body), `Đã gửi ${body.side.toUpperCase()} ${body.volume} ${body.instrument}…`);
+  }
+  async function sendPending(body) {
+    const bad = badInput(body, true);
+    if (bad) { toast(bad, 'err'); return false; }
+    return act('order', () => api('POST', '/api/orders', body), `Đã gửi ${body.side.toUpperCase()} ${body.type.toUpperCase()} ${body.volume} ${body.instrument} @ ${body.price}`);
+  }
+
+  // Set SL/TP of an open position. Pass undefined to leave a value unchanged, null/'' to remove.
+  function setPositionSlTp(p, sl, tp) {
+    const level = (v) => (v === undefined ? undefined : v === null || v === '' ? null : String(v));
+    const body = { stop_loss_price: level(sl), take_profit_price: level(tp) };
+    return actInTurn(`sltp:${p.position_id}`, () => {
+      const { order } = sltpOf(p);
+      if (order) return api('PATCH', `/api/orders/${encodeURIComponent(order.order_id)}`, body);
+      if (!body.stop_loss_price && !body.take_profit_price) throw new Error('Nhập SL hoặc TP');
+      return api('POST', '/api/orders', { type: 'sltp', position_id: p.position_id, ...body });
+    }, `Đã gửi sửa SL/TP #${p.position_id}`);
+  }
+  const modifyPending = (o, body) => actInTurn(`order:${o.order_id}`,
+    () => api('PATCH', `/api/orders/${encodeURIComponent(o.order_id)}`, body), `Đã gửi sửa lệnh #${o.order_id}`);
+  const cancelPending = (o) => actInTurn(`order:${o.order_id}`,
+    () => api('DELETE', `/api/orders/${encodeURIComponent(o.order_id)}`), `Đã gửi huỷ lệnh #${o.order_id}`);
+
+  function closePosition(p, volume) {
+    const full = !volume || Number(volume) >= Number(p.volume);
+    const q = new URLSearchParams({ instrument: p.instrument, direction: sideOf(p) });
+    if (!full) q.set('volume', String(volume));
+    return act(`close:${p.position_id}`, () => api('DELETE', `/api/positions/${encodeURIComponent(p.position_id)}?${q}`),
+      `Đã gửi đóng #${p.position_id}${full ? '' : ` (${volume})`}`);
+  }
+
+  /* ---- several at once ---- */
+  /** What a bulk action covers: { title, close: positions, cancel: pending orders, be: positions } */
+  function bulkGroup(kind, sym) {
+    const pos = sym ? S.positions.filter((p) => p.instrument === sym) : S.positions;
+    const g = (title, x) => ({ title, close: [], cancel: [], be: [], ...x });
+    switch (kind) {
+      case 'be': return g(sym ? `BE tất cả ${sym}` : 'BE hàng loạt (SL về giá vào – lệnh đang lãi)', { be: beCandidates(pos) });
+      case 'all': return g('Đóng tất cả lệnh', { close: pos });
+      case 'sym': return g(`Đóng tất cả ${sym}`, { close: pos });
+      case 'profit': return g('Đóng các lệnh đang lãi', { close: pos.filter((p) => posPnl(p) > 0) });
+      case 'loss': return g('Đóng các lệnh đang lỗ', { close: pos.filter((p) => posPnl(p) < 0) });
+      case 'buy': return g('Đóng tất cả BUY', { close: pos.filter((p) => sideOf(p) === 'buy') });
+      case 'sell': return g('Đóng tất cả SELL', { close: pos.filter((p) => sideOf(p) === 'sell') });
+      case 'pending': return g('Huỷ tất cả lệnh chờ', { cancel: pendingOrders() });
+      default: return g('Đóng tất cả + huỷ lệnh chờ', { close: pos, cancel: pendingOrders() });
     }
-    function update() {
-      if (!items.length || !chart.series) return;
-      const psw = chart.api.priceScale('right').width();
-      box.style.right = `${psw}px`;
-      const left = tagSide === 'left';
-      box.classList.toggle('left', left);
-      const h = wrap.clientHeight - 28; // leave the time axis free
-      const shown = [];
-      for (const it of items) {
-        const px = it.price();
-        const y = px > 0 ? chart.series.priceToCoordinate(px) : null;
-        const vis = y !== null && y >= 0 && y <= h;
-        it.el.style.display = vis ? '' : 'none';
-        if (!vis) continue;
-        const txt = it.text(), cl = it.cls ? it.cls() : '';
-        if (txt !== it.txt) { it.tEl.textContent = txt; it.txt = txt; }
-        if (cl !== it.cl) { it.tEl.className = `t ${cl}`; it.cl = cl; }
-        if (typeof it.vol === 'function') { const vt = it.vol(); if (vt !== it.vt) { it.vEl.textContent = vt; it.vt = vt; } }
-        if (!it.h) it.h = it.el.offsetHeight;
-        it.y = y;
-        shown.push(it);
-      }
-      // TradingView style: all tags share the same right edge and overlap; hover brings one to the front
-      for (const it of shown) {
-        const tf = `translate(${left ? 8 : -8}px, ${Math.round(it.y - (it.h || 20) / 2)}px)`;
-        if (it.tf !== tf) { it.el.style.transform = tf; it.tf = tf; }
-      }
-    }
-    // Track the chart every frame while it is on screen; when its view is hidden, just check back 4×/s.
-    (function loop() {
-      if (wrap.offsetParent === null) return setTimeout(loop, 250);
-      update();
-      requestAnimationFrame(loop);
-    })();
-    const layer = { set, update };
-    tagLayers.push(layer);
-    return layer;
+  }
+  const bulkSize = (g) => g.close.length + g.cancel.length + g.be.length;
+
+  /** Title, totals and list for the question "are you sure?". */
+  function bulkHtml(g) {
+    const total = g.close.reduce((a, p) => a + (posPnl(p) || 0), 0);
+    const name = (p) => `<span class="side ${sideOf(p)}">${sideOf(p)}</span> ${esc(p.volume)} ${esc(p.instrument)} #${esc(p.position_id)}`;
+    const sums = [
+      g.close.length && `${g.close.length} lệnh mở · Lãi/lỗ ước tính <b class="${total >= 0 ? 'up' : 'down'}">${fmtM(total)} ${esc(S.currency)}</b>`,
+      g.cancel.length && `${g.cancel.length} lệnh chờ`,
+      g.be.length && `Đặt Stop Loss = giá vào cho ${g.be.length} lệnh. TP giữ nguyên.`,
+    ].filter(Boolean);
+    const rows = [
+      ...g.close.map((p) => { const v = posPnl(p); return `<div><span>${name(p)}</span><b class="${v >= 0 ? 'up' : 'down'}">${isNaN(v) ? '…' : fmtM(v)}</b></div>`; }),
+      ...g.cancel.map((o) => `<div><span>Huỷ ${esc(o.order_type || o.type)} ${sideOf(o)} ${esc(o.volume)} ${esc(o.instrument)}</span><span>@ ${fmtP(o.instrument, o.price)}</span></div>`),
+      ...g.be.map((p) => { const sl = sltpOf(p).stop_loss_price; return `<div><span>${name(p)}</span><span>SL ${sl ? fmtP(p.instrument, sl) : '—'} → <b>${fmtP(p.instrument, p.open_price)}</b></span></div>`; }),
+    ];
+    return `<h3>${esc(g.title)}</h3><p class="muted small">${sums.join(' · ')}</p><div class="confirm-list">${rows.join('')}</div>`;
+  }
+
+  function bulkRun(g) {
+    const body = {
+      close: g.close.map((p) => ({ id: p.position_id, instrument: p.instrument, direction: sideOf(p) })),
+      cancel: g.cancel.map((o) => o.order_id),
+      sl: g.be.map((p) => {
+        const { order } = sltpOf(p);
+        return { position_id: p.position_id, order_id: order && order.order_id, stop_loss_price: fmtP(p.instrument, p.open_price) };
+      }),
+    };
+    return act('bulk', () => api('POST', '/api/bulk', body, 180e3), (r) => {
+      const bad = r.results.filter((x) => !x.ok);
+      toast(`Đã gửi ${r.results.length - bad.length}/${r.results.length} yêu cầu`, bad.length ? '' : 'ok');
+      bad.slice(0, 3).forEach((x) => toast(`#${x.id}: ${x.error}`, 'err'));
+      setTimeout(refreshSnapshot, 2000);
+    });
+  }
+
+  /* ------------------------------------------------------------ history */
+  let histReq = 0;
+  /** Deals of the last `days` days (1 = today) into S.hist, newest first. Resolves to false if another range was picked meanwhile. */
+  async function loadHistory(days) {
+    const id = ++histReq;
+    const now = new Date();
+    const from = days === 1 ? new Date(now.getFullYear(), now.getMonth(), now.getDate()) : new Date(now - days * 86400e3);
+    const iso = (d) => encodeURIComponent(d.toISOString().replace(/\.\d{3}Z$/, 'Z'));
+    S.hist.days = days;
+    const r = await api('GET', `/api/history/deals?from=${iso(from)}&to=${iso(new Date(now.getTime() + 60e3))}`, undefined, 120e3);
+    if (id !== histReq) return false;
+    const deals = (r.items || []).map((x) => x.deal || x).reverse();
+    S.hist = { days, deals, opens: C.openDeals(deals), truncated: Boolean(r.truncated) };
+    return true;
+  }
+  /** Open price, time and side of the position a deal belongs to: from its opening deal, the live position or what we remember. */
+  function openInfoFor(d) {
+    const id = String((d && d.position_id) || '');
+    if (!id) return null;
+    const o = S.hist.opens.get(id);
+    if (o) return { price: o.price, time: o.create_time, side: sideOf(o) };
+    const p = posById(id);
+    return p ? { price: p.open_price, time: p.create_time, side: sideOf(p) } : opened[id] || null;
+  }
+
+  /* ------------------------------------------------------------ candles */
+  /** @param {string} [toIso] only candles before this time */
+  async function loadCandles(sym, tf, count, toIso) {
+    const q = new URLSearchParams({ instrument: sym, timeframe: tf, count: String(count), ...(toIso ? { to: toIso } : {}) });
+    const r = await api('GET', `/api/candles?${q}`);
+    return C.dedupe((r.candles || []).map((c) => C.toBar(c, TZ)));
   }
 
   window.WT = {
-    $, $$, esc, TFS, TF_SEC, TZ, LS, S, hooks,
-    api, toast, digits, fmtP, fmtM, fmtT, fmtDur, sideOf, priceHtml, cond,
-    boot, showLogin, logout, saveWatch, resubscribe, refreshSnapshot,
-    convPair, convert, posPnl, floatingPnl, accountSummary, sltpOf, pendingOrders, beCandidates,
-    watchOp, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkClose, bulkBe, bulkRun,
-    toBar, dedupe, loadCandles, applyTickToBars, nextCloseMs,
-    tagLayer, pendLabel, resetChartView, openInfoFor, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide,
+    ...C, $, $$, esc, setText, setClass, TZ, LS, S, on,
+    api, toast, digits, fmtP, cond, boot, logout, setWatch, resubscribe, updateTitle,
+    posById, orderById, pendingOrders, sltpOf, pnlAt, closePx, posPnl, floatingPnl, accountRows, leverageText, beCandidates, pendLabel,
+    isBusy, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
+    bulkGroup, bulkSize, bulkHtml, bulkRun, loadHistory, openInfoFor, loadCandles,
   };
 })();

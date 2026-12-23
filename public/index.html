@@ -14,27 +14,7 @@
   <title>WebTrader</title>
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
-  <script>
-    // iOS home-screen web apps with a black-translucent status bar report a viewport that is
-    // short by the status-bar height, leaving an empty strip at the bottom. Size the app to
-    // the real screen instead when running standalone.
-    (function () {
-      var standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
-      function fit() {
-        var h = window.innerHeight;
-        if (standalone && /iP(hone|od|ad)/.test(navigator.userAgent)) {
-          var portrait = window.innerWidth < window.innerHeight;
-          var full = portrait ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
-          // ignore while the keyboard is open (viewport much shorter than the screen)
-          if (full - h < 120) h = full;
-        }
-        document.documentElement.style.setProperty('--app-h', h + 'px');
-      }
-      fit();
-      addEventListener('resize', fit);
-      addEventListener('orientationchange', function () { setTimeout(fit, 300); });
-    })();
-  </script>
+  <script src="/fit.js"></script>
 </head>
 <body>
   <!-- ============ LOGIN ============ -->
@@ -45,6 +25,9 @@
 
       <label id="appPassRow" class="hidden">Mật khẩu ứng dụng
         <input name="appPassword" type="password" autocomplete="current-password">
+      </label>
+      <label id="totpRow" class="hidden">Mã 6 số
+        <input name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123456">
       </label>
 
       <div id="credFields">
@@ -72,7 +55,7 @@
       <label class="check"><input type="checkbox" name="remember" checked> Ghi nhớ đăng nhập trên thiết bị này</label>
       <button type="submit" class="btn primary block" id="loginBtn">Đăng nhập</button>
       <p id="loginErr" class="err small"></p>
-      <p class="muted tiny">Key chỉ được giữ trong RAM của server (Node.js) để ký request, không lưu trên điện thoại.</p>
+      <p class="muted tiny">API secret không lưu trên điện thoại. Nếu chọn ghi nhớ, server giữ bản đã mã hoá để tự đăng nhập lại; nếu không, chỉ giữ trong RAM.</p>
     </form>
   </section>
 
@@ -106,6 +89,7 @@
         <div class="chart-ohlc" id="chartOhlc"></div>
         <div class="chart-wrap">
           <div id="chart" class="chart"></div>
+          <button id="spreadToggle" class="chip on-chart" title="Ẩn/hiện giá Bid/Ask và spread">Spread</button>
           <div id="countdown" class="countdown hidden"></div>
         </div>
         <div class="chart-trade" id="chartTrade">
@@ -145,7 +129,6 @@
         </div>
         <div class="acct-summary" id="histSummary"></div>
         <ul id="dealList" class="list"></ul>
-        <button id="histMore" class="btn ghost block hidden">Tải thêm</button>
       </div>
 
       <!-- Settings -->
@@ -161,6 +144,7 @@
         </div>
         <a href="/web" class="btn ghost block" style="display:block;text-align:center;text-decoration:none;color:var(--text);margin:0 14px 10px;width:calc(100% - 28px)">🖥 Mở bản máy tính</a>
         <button id="logoutBtn" class="btn danger block">Đăng xuất</button>
+        <button id="logoutAllBtn" class="btn ghost block">Đăng xuất mọi thiết bị</button>
         <p class="muted tiny center">Mẹo: Safari → Chia sẻ → “Thêm vào MH chính” để dùng như app.</p>
       </div>
     </main>
@@ -180,8 +164,10 @@
   <a id="desktopHint" href="/web" class="desktop-hint hidden">🖥 Màn hình rộng? Mở bản máy tính →</a>
   <div id="toasts"></div>
 
-  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/calc.js"></script>
   <script src="/core.js"></script>
+  <!-- the chart library loads after the quotes are on screen -->
+  <script src="/chart.js" data-lib-src="/vendor/lightweight-charts.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -1,23 +1,38 @@
 'use strict';
 require('dotenv').config();
+const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const crypto = require('crypto');
 const express = require('express');
-const cookieParser = require('cookie-parser');
-const { WebSocketServer, WebSocket } = require('ws');
-const { ExnessClient: RealClient, ApiError } = require('./src/exness');
+const compression = require('compression');
+const { WebSocketServer } = require('ws');
+const { ExnessClient: RealClient, ApiError, NetError } = require('./src/exness');
+const { isLoopback, isStrong, startupError, safeEqual, sessionEpoch, LoginGuard, Totp } = require('./src/auth');
+const { Sessions, refused } = require('./src/sessions');
+const { fetchRange } = require('./src/history');
 const store = require('./src/store');
 const MOCK = process.env.MOCK === '1';
 const ExnessClient = MOCK ? require('./src/mock').MockClient : RealClient;
 
+/* ------------------------------------------------------------------ */
+/* Configuration                                                       */
+/* ------------------------------------------------------------------ */
+const list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
 const APP_PASSWORD = process.env.APP_PASSWORD || '';
+const TOTP_SECRET = process.env.TOTP_SECRET || '';
 const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true';
-const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_HOURS || 12) * 3600e3;
-const COOKIE = 'wt_sid';
-const REMEMBER_MS = Number(process.env.REMEMBER_DAYS || 30) * 86400e3;
+const REMEMBER_MS = Number(process.env.REMEMBER_DAYS || 7) * 86400e3;
+// login form: optionally only accept Exness hosts under these domains
+const HOST_SUFFIXES = list(process.env.EXN_ALLOWED_HOSTS).map((s) => s.replace(/^\.+/, '').toLowerCase());
+
+const problem = startupError({ host: MOCK ? 'localhost' : HOST, password: APP_PASSWORD, totpSecret: TOTP_SECRET });
+if (problem) {
+  console.error(`\nKhông khởi động: ${problem}\n`);
+  process.exit(1);
+}
 
 // Optional server-side credentials (so the phone only needs APP_PASSWORD).
 const ENV_CREDS = {
@@ -29,438 +44,249 @@ const ENV_CREDS = {
 };
 const HAS_ENV_CREDS = MOCK || Boolean(ENV_CREDS.apiKey && ENV_CREDS.apiSecret && ENV_CREDS.accountId);
 
+const sessions = new Sessions({
+  makeClient: (creds) => new ExnessClient({ ...creds, hostSuffixes: HOST_SUFFIXES }),
+  envCreds: HAS_ENV_CREDS ? ENV_CREDS : null,
+  epoch: sessionEpoch(APP_PASSWORD, TOTP_SECRET, store.key()),
+  idleMs: Number(process.env.SESSION_IDLE_HOURS || 12) * 3600e3,
+  rememberMs: REMEMBER_MS,
+});
+const loginGuard = new LoginGuard();
+const totp = TOTP_SECRET ? new Totp(TOTP_SECRET) : null;
+
 /* ------------------------------------------------------------------ */
-/* Sessions                                                            */
+/* Who is asking                                                       */
 /* ------------------------------------------------------------------ */
-/** @type {Map<string, Session>} */
-const sessions = new Map();
-
-/**
- * One Hub per trading account: owns the upstream ticks/events WebSockets and fans them out
- * to every browser socket of every session on that account. Exness allows only
- * max_active_connections (5) per account, so sessions must not open their own streams.
- */
-/** @type {Map<string, Hub>} */
-const hubs = new Map();
-const MAX_WS_BUFFER = 1 << 20; // 1 MiB queued per browser socket
-
-class Hub {
-  static for(client, instruments) {
-    const key = `${client.accountId}|${client.accessPoint}`;
-    let h = hubs.get(key);
-    if (!h) {
-      h = new Hub(key, client, instruments);
-      hubs.set(key, h);
-    }
-    return h;
-  }
-
-  constructor(key, client, instruments) {
-    this.key = key;
-    this.client = client;
-    this.instruments = new Set(instruments);
-    this.sessions = new Set();
-    /** @type {Set<WebSocket>} browser sockets (all sessions) */
-    this.clients = new Set();
-    this.ticks = null;
-    this.events = null;
-    this.tickSubs = new Set(); // instruments subscribed upstream
-    this.lastTicks = new Map();
-    this.retry = { ticks: 0, events: 0 };
-    this.timers = {};
-    this.closed = false;
-    this.msgId = 0;
-  }
-
-  /** @param {string} [instrument] if set, only sockets subscribed to it receive the message */
-  broadcast(obj, instrument) {
-    let s;
-    for (const c of this.clients) {
-      if (c.readyState !== WebSocket.OPEN) continue;
-      if (instrument && !(c.subs && c.subs.has(instrument))) continue;
-      // a slow phone on a bad network: drop ticks rather than buffer them in RAM
-      if (instrument && c.bufferedAmount > MAX_WS_BUFFER) continue;
-      c.send((s ??= JSON.stringify(obj)));
-    }
-  }
-
-  status() {
-    const st = (ws) => (ws && ws.readyState === WebSocket.OPEN ? 'open' : 'closed');
-    return { t: 'status', ticks: st(this.ticks), events: st(this.events) };
-  }
-
-  wantedInstruments() {
-    const want = new Set();
-    for (const c of this.clients) for (const i of c.subs || []) if (this.instruments.has(i)) want.add(i);
-    return want;
-  }
-
-  // ---- upstream streams ----
-  ensureStreams() {
-    if (this.closed) return;
-    clearTimeout(this.timers.idle);
-    if (!this.ticks) this.connect('ticks');
-    if (!this.events) this.connect('events');
-  }
-
-  connect(kind) {
-    if (this.closed) return;
-    let ws;
-    try {
-      ws = this.client.openStream(kind);
-    } catch (e) {
-      console.error(`[${kind}] open failed`, e.message);
-      return this.scheduleReconnect(kind);
-    }
-    this[kind] = ws;
-    ws.on('open', () => {
-      this.retry[kind] = 0;
-      console.log(`[${this.client.accountId}] upstream ${kind} open`);
-      if (kind === 'ticks') {
-        this.tickSubs.clear();
-        this.syncTickSubs();
-      } else {
-        this.send(ws, { subscribe: { event: 'transactions' } });
-        this.send(ws, { subscribe: { event: 'account_state' } });
-      }
-      this.broadcast(this.status());
-    });
-    ws.on('message', (buf) => {
-      let msg;
-      try {
-        msg = JSON.parse(buf.toString());
-      } catch {
-        return;
-      }
-      if (kind === 'ticks' && msg && msg.instrument && msg.bid !== undefined) {
-        this.lastTicks.set(msg.instrument, msg);
-        this.broadcast({ t: 'tick', d: msg }, msg.instrument);
-      } else {
-        this.broadcast({ t: kind === 'ticks' ? 'tickctl' : 'event', d: msg });
-      }
-    });
-    ws.on('unexpected-response', (req, res) => {
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () => {
-        console.error(`[${kind}] handshake HTTP ${res.statusCode}: ${body.slice(0, 300)}`);
-        this.broadcast({ t: 'error', where: kind, status: res.statusCode, message: body.slice(0, 300) });
-      });
-    });
-    ws.on('error', (e) => console.error(`[${kind}] ws error`, e.message));
-    ws.on('close', (code, reason) => {
-      if (this[kind] === ws) this[kind] = null;
-      console.log(`[${this.client.accountId}] upstream ${kind} closed ${code} ${reason}`);
-      this.broadcast(this.status());
-      if (!this.closed && this.clients.size) this.scheduleReconnect(kind);
-    });
-  }
-
-  scheduleReconnect(kind) {
-    const n = Math.min(this.retry[kind]++, 6);
-    const delay = Math.min(30000, 1000 * 2 ** n) + Math.random() * 500;
-    clearTimeout(this.timers[kind]);
-    this.timers[kind] = setTimeout(() => {
-      if (!this[kind] && this.clients.size) this.connect(kind);
-    }, delay);
-  }
-
-  send(ws, body) {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id: `wt-${++this.msgId}`, ...body }));
-  }
-
-  syncTickSubs() {
-    const ws = this.ticks;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const want = this.wantedInstruments();
-    const add = [...want].filter((i) => !this.tickSubs.has(i));
-    const del = [...this.tickSubs].filter((i) => !want.has(i));
-    if (add.length) {
-      this.send(ws, { subscribe: { event: 'ticks', instruments: add, 'send-last-ticks-on-subscribe': true } });
-      add.forEach((i) => this.tickSubs.add(i));
-    }
-    if (del.length) {
-      this.send(ws, { unsubscribe: { event: 'ticks', instruments: del } });
-      del.forEach((i) => this.tickSubs.delete(i));
-    }
-  }
-
-  dropClient(c) {
-    this.clients.delete(c);
-    this.syncTickSubs();
-    if (!this.clients.size) {
-      // keep upstream briefly so iOS app-switching doesn't churn connections
-      this.timers.idle = setTimeout(() => this.closeStreams(), 60000);
-    }
-  }
-
-  closeStreams() {
-    for (const k of ['ticks', 'events']) {
-      clearTimeout(this.timers[k]);
-      const ws = this[k];
-      this[k] = null;
-      if (ws) ws.terminate();
-    }
-    this.tickSubs.clear();
-  }
-
-  release(session) {
-    this.sessions.delete(session);
-    if (!this.sessions.size) {
-      this.closed = true;
-      clearTimeout(this.timers.idle);
-      this.closeStreams();
-      hubs.delete(this.key);
-    }
-  }
+// Without a strong password the app is for this machine only. A proxy in front of it, or a web page that points
+// its own domain at 127.0.0.1, would open it to others: serve only direct requests to a loopback name.
+const LOCAL_ONLY = !MOCK && !isStrong(APP_PASSWORD);
+const LOCAL_ONLY_MSG = 'APP_PASSWORD đang trống hoặc ngắn hơn 12 ký tự nên app chỉ phục vụ http://localhost trên chính máy này. Đặt APP_PASSWORD trong .env rồi chạy lại.';
+function notLocal(req) {
+  const h = req.headers;
+  return Boolean(h['x-forwarded-for'] || h['x-forwarded-host'] || h.forwarded) || !isLoopback(String(h.host || '').replace(/:\d+$/, ''));
 }
 
-class Session {
-  constructor(client, account, instruments, id) {
-    this.id = id || crypto.randomBytes(32).toString('base64url');
-    this.client = client;
-    this.account = account;
-    this.instruments = new Set(instruments);
-    this.conditions = new Map();
-    this.lastSeen = Date.now();
-    /** @type {Set<WebSocket>} this session's browser sockets */
-    this.sockets = new Set();
-    this.hub = Hub.for(client, instruments);
-    this.hub.sessions.add(this);
-  }
+// These work on the raw request: the WebSocket upgrade does not pass through Express.
+const peer = (req) => String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+function isHttps(req) {
+  return COOKIE_SECURE || (isLoopback(peer(req)) && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https');
+}
+// over https the __Host- prefix makes browsers refuse a cookie planted by another (sub)domain or over plain http
+const cookieName = (req) => (isHttps(req) ? '__Host-wt_sid' : 'wt_sid');
 
-  touch() {
-    this.lastSeen = Date.now();
+// Never throws: a malformed Cookie header must not crash the process.
+function sessionId(req) {
+  const name = cookieName(req);
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i >= 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim(); // base64url, nothing to decode
   }
-
-  get lastTicks() {
-    return this.hub.lastTicks;
-  }
-
-  destroy(forget = false) {
-    for (const c of this.sockets) {
-      this.hub.clients.delete(c);
-      c.close(4001, 'logged out');
-    }
-    this.sockets.clear();
-    sessions.delete(this.id);
-    this.hub.syncTickSubs();
-    this.hub.release(this);
-    if (forget) store.remove(this.id);
-  }
+  return undefined;
 }
 
-setInterval(() => {
-  const now = Date.now();
-  for (const s of sessions.values()) {
-    if (!s.sockets.size && now - s.lastSeen > SESSION_IDLE_MS) s.destroy();
-  }
-}, 60000).unref();
-
 /* ------------------------------------------------------------------ */
-/* HTTP                                                                */
+/* HTTP: headers and static files                                      */
 /* ------------------------------------------------------------------ */
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', process.env.TRUST_PROXY === 'true');
-app.use(express.json({ limit: '32kb' }));
-app.use(cookieParser());
+app.set('trust proxy', 'loopback'); // only a proxy on this machine may tell us the client's address
 app.use((req, res, next) => {
+  const host = /^[\w.:[\]-]+$/.test(req.headers.host || '') ? req.headers.host : '';
   res.set({
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'camera=(), geolocation=(), microphone=(), payment=(), usb=()',
+    'Content-Security-Policy': [
+      "default-src 'none'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'", // the chart library adds a <style>, some templates use style=""
+      "img-src 'self' data:",
+      "manifest-src 'self'",
+      `connect-src 'self'${host ? ` ws://${host} wss://${host}` : ''}`, // older Safari does not count WebSockets as 'self'
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ].join('; '),
   });
+  if (isHttps(req)) res.set('Cross-Origin-Opener-Policy', 'same-origin'); // browsers ignore it (and complain) on plain http
+  if (LOCAL_ONLY && notLocal(req)) return res.status(403).type('text').send(LOCAL_ONLY_MSG);
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
   next();
 });
+app.use(compression());
 
-// HTML/JS/CSS always revalidate (ETag makes the check cheap) so an edit or deploy shows up on the next load;
-// icons are cached for an hour; the vendored chart library only changes with npm install.
-const noCacheHtml = (res, file) => {
-  if (/\.(html|js|css)$/.test(file)) res.setHeader('Cache-Control', 'no-cache');
-};
-app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: '1h', setHeaders: noCacheHtml }));
-app.get('/web', (req, res) =>
-  res.sendFile(path.join(__dirname, 'public', 'desktop.html'), { headers: { 'Cache-Control': 'no-cache' } }),
-);
-app.get('/vendor/lightweight-charts.js', (req, res) =>
-  res.sendFile(path.join(__dirname, 'node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js'), {
-    maxAge: '7d',
-  }),
-);
+const PUBLIC = path.join(__dirname, 'public');
+const CHART_LIB = path.join(__dirname, 'node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js');
+const versionOf = (st) => Math.round(st.mtimeMs).toString(36) + st.size.toString(36);
 
-// naive login throttling
-const attempts = new Map();
-function throttle(req) {
-  const k = req.ip;
-  const now = Date.now();
-  const a = (attempts.get(k) || []).filter((t) => now - t < 10 * 60e3);
-  a.push(now);
-  attempts.set(k, a);
-  return a.length > 20;
+// The pages always revalidate and name their scripts and styles with ?v=<version>. A file requested with its
+// current version may be kept for good: an edit or a deploy changes the version, so it shows up on the next load.
+function assetHeaders(res, file, st) {
+  if (/\.(js|css)$/.test(file)) {
+    res.setHeader('Cache-Control', res.req.query.v === versionOf(st) ? 'public, max-age=31536000, immutable' : 'no-cache');
+  }
 }
-
-function safeEqual(a, b) {
-  const x = crypto.createHash('sha256').update(String(a)).digest();
-  const y = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(x, y);
+function page(name) {
+  return (req, res) => {
+    const html = fs.readFileSync(path.join(PUBLIC, name), 'utf8').replace(/(src|href)="(\/[\w./-]+\.(?:js|css))"/g, (all, attr, url) => {
+      const st = fs.statSync(url.startsWith('/vendor/') ? CHART_LIB : path.join(PUBLIC, url), { throwIfNoEntry: false });
+      return st ? `${attr}="${url}?v=${versionOf(st)}"` : all;
+    });
+    res.set('Cache-Control', 'no-cache').type('html').send(html);
+  };
 }
+app.get(['/', '/index.html'], page('index.html'));
+app.get(['/web', '/desktop.html'], page('desktop.html'));
+app.get('/vendor/lightweight-charts.js', (req, res) => {
+  assetHeaders(res, CHART_LIB, fs.statSync(CHART_LIB));
+  res.sendFile(CHART_LIB, { cacheControl: false });
+});
+app.use(express.static(PUBLIC, { index: false, maxAge: '1h', setHeaders: assetHeaders }));
 
-app.get('/api/config', (req, res) => {
-  res.json({
-    needsAppPassword: Boolean(APP_PASSWORD),
-    serverCredentials: HAS_ENV_CREDS,
-    defaultGateway: ENV_CREDS.gatewayUrl,
-  });
+app.use(express.json({ limit: '32kb' }));
+
+/* ------------------------------------------------------------------ */
+/* Login and sessions                                                  */
+/* ------------------------------------------------------------------ */
+const publicConfig = () => ({
+  needsAppPassword: Boolean(APP_PASSWORD),
+  needsTotp: Boolean(totp),
+  serverCredentials: HAS_ENV_CREDS,
+  defaultGateway: ENV_CREDS.gatewayUrl,
+});
+const me = (s) => ({ account: s.account, accessPoint: s.client.accessPoint, instruments: [...s.instruments].sort() });
+/** Everything a page needs to draw its first screen, from memory. */
+const bootData = (s) => ({ me: me(s), conditions: s.hub.knownSpecs(), snapshot: s.hub.cachedSnapshot() });
+
+app.get('/api/config', (req, res) => res.json(publicConfig()));
+
+app.get('/api/boot', async (req, res) => {
+  const s = await sessions.get(sessionId(req));
+  if (s) s.touch();
+  res.json({ config: publicConfig(), ...(s ? bootData(s) : { me: null }) });
 });
 
 app.post('/api/login', async (req, res) => {
-  if (throttle(req)) return res.status(429).json({ error: 'Thử lại sau vài phút' });
+  const wait = loginGuard.wait(req.ip);
+  if (wait > 0) return res.status(429).json({ error: `Sai quá nhiều lần. Thử lại sau ${Math.ceil(wait / 60e3)} phút` });
   const b = req.body || {};
-  if (APP_PASSWORD && !safeEqual(b.appPassword || '', APP_PASSWORD)) {
-    return res.status(401).json({ error: 'Sai mật khẩu ứng dụng' });
+  if ((APP_PASSWORD && !safeEqual(b.appPassword || '', APP_PASSWORD)) || (totp && !totp.verify(b.totp))) {
+    loginGuard.fail(req.ip);
+    console.warn(`login refused for ${req.ip}`);
+    return res.status(401).json({ error: totp ? 'Sai mật khẩu ứng dụng hoặc mã 6 số' : 'Sai mật khẩu ứng dụng' });
   }
-  const useEnv = HAS_ENV_CREDS && !b.apiKey;
   const remember = b.remember === true || b.remember === 'on' || b.remember === 'true';
-  const creds = useEnv
-    ? ENV_CREDS
+  const creds = HAS_ENV_CREDS && !b.apiKey
+    ? { useEnv: true } // env creds are not copied to disk; only this marker
     : {
         apiKey: b.apiKey,
         apiSecret: b.apiSecret,
         accountId: b.accountId,
         gatewayUrl: b.gatewayUrl || ENV_CREDS.gatewayUrl,
         accessPoint: b.accessPoint,
+        guard: Boolean(b.gatewayUrl || b.accessPoint), // hosts from .env are trusted, typed ones are checked
       };
   try {
-    const s = await openSession(creds);
-    if (remember) {
-      // env creds are not copied to disk; only a marker to reuse them
-      store.save(s.id, useEnv ? { useEnv: true } : { ...creds, accessPoint: s.client.accessPoint }, REMEMBER_MS);
-    }
-    res.cookie(COOKIE, s.id, {
-      httpOnly: true,
-      sameSite: 'strict',
-      secure: COOKIE_SECURE,
-      ...(remember ? { maxAge: REMEMBER_MS } : {}),
-      path: '/',
+    const s = await sessions.open(creds);
+    if (remember) sessions.remember(s, creds);
+    res.cookie(cookieName(req), s.id, {
+      httpOnly: true, sameSite: 'strict', secure: isHttps(req), path: '/', ...(remember ? { maxAge: REMEMBER_MS } : {}),
     });
-    res.json({ ok: true });
+    res.json({ ok: true, ...bootData(s) });
   } catch (e) {
     console.error('login failed:', e.message);
-    res.status(e instanceof ApiError ? (e.status === 401 || e.status === 403 ? 401 : 502) : 400).json({
-      error: e.message,
-      code: e.code,
-    });
+    const status = refused(e) ? 401 : e instanceof ApiError || e instanceof NetError ? 502 : 400;
+    res.status(status).json({ error: e.message, code: e.code });
   }
 });
 
-async function openSession(creds, id) {
-  const client = new ExnessClient(creds);
-  await client.discover();
-  if (client.loadLimits) await client.loadLimits();
-  const [account, list] = await Promise.all([client.account(), client.instruments(true)]);
-  const s = new Session(client, account, (list && list.instruments) || [], id);
-  sessions.set(s.id, s);
-  return s;
-}
-
-// Restore a remembered session after a server restart (or idle eviction).
-const restoring = new Map();
-async function getSession(id) {
-  if (!id) return null;
-  const live = sessions.get(id);
-  if (live) return live;
-  if (restoring.has(id)) return restoring.get(id);
-  const saved = store.load(id);
-  if (!saved) return null;
-  const creds = saved.useEnv ? (HAS_ENV_CREDS ? ENV_CREDS : null) : saved;
-  if (!creds) return null;
-  const p = openSession(creds, id)
-    .catch((e) => {
-      console.error('restore session failed:', e.message);
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) store.remove(id);
-      return null;
-    })
-    .finally(() => restoring.delete(id));
-  restoring.set(id, p);
-  return p;
-}
-
 async function auth(req, res, next) {
-  const s = await getSession(req.cookies[COOKIE]);
+  const s = await sessions.get(sessionId(req));
   if (!s) return res.status(401).json({ error: 'Chưa đăng nhập' });
   s.touch();
   req.s = s;
   next();
 }
 
+function clearCookie(req, res) {
+  res.clearCookie(cookieName(req), { httpOnly: true, sameSite: 'strict', secure: isHttps(req), path: '/' });
+}
 app.post('/api/logout', auth, (req, res) => {
-  req.s.destroy(true);
-  res.clearCookie(COOKIE, { path: '/' });
+  sessions.end(req.s, true);
+  clearCookie(req, res);
+  res.json({ ok: true });
+});
+app.post('/api/logout-all', auth, (req, res) => {
+  console.log(`logout-all from ${req.ip}`);
+  sessions.endAll();
+  clearCookie(req, res);
   res.json({ ok: true });
 });
 
-app.get('/api/me', auth, (req, res) => {
-  res.json({
-    account: req.s.account,
-    accessPoint: req.s.client.accessPoint,
-    instruments: [...req.s.instruments].sort(),
-  });
-});
-
+app.get('/api/me', auth, (req, res) => res.json(me(req.s)));
 app.get('/api/account', auth, async (req, res) => {
   req.s.account = await req.s.client.account();
   res.json(req.s.account);
 });
-
 app.get('/api/limits', auth, async (req, res) => res.json(await req.s.client.limits()));
 
-app.get('/api/conditions/:sym', auth, async (req, res) => {
-  const s = req.s;
-  const sym = req.params.sym;
-  if (!s.instruments.has(sym)) return res.status(404).json({ error: 'Không có symbol này' });
-  res.json(await getCond(s, sym));
-});
-
-async function getCond(s, sym) {
-  let c = s.conditions.get(sym);
-  if (!c || (c.data && Date.now() - c.at > 3600e3)) {
-    // share one in-flight request per symbol
-    c = { at: Date.now(), data: null, p: s.client.conditions(sym) };
-    s.conditions.set(sym, c);
-    c.p.then((d) => { c.data = d; c.at = Date.now(); }, () => s.conditions.delete(sym));
-  }
-  return c.data || c.p;
-}
-
+/* ------------------------------------------------------------------ */
+/* Input checks                                                        */
+/* ------------------------------------------------------------------ */
 class UserError extends Error {
   constructor(msg) { super(msg); this.status = 400; }
 }
 
-/**
- * Instant execution (exec_mode "instant") requires a requested price + deviation.
- * side = the side of the deal being executed (buy fills at ask, sell fills at bid).
- */
-async function instantParams(s, instrument, side, given = {}) {
-  const c = await getCond(s, instrument);
-  const instant = String(c.exec_mode || s.account?.settings?.execution_mode || '').toLowerCase() === 'instant';
-  if (!instant) return {};
-  const t = s.lastTicks.get(instrument);
-  if (!given.price && (!t || Date.now() - Date.parse(t.timestamp) > 120e3)) {
-    throw new UserError(`Chưa có giá realtime cho ${instrument} (thị trường đóng cửa hoặc stream chưa kết nối)`);
+const str = (v) => (v === undefined || v === null || v === '' ? undefined : String(v).trim());
+/** A decimal number, kept as text the way Exness expects it. Empty → undefined. */
+function num(v, label, { zero = false, required = false } = {}) {
+  const s = str(v)?.replace(/^\./, '0.').replace(/\.$/, ''); // ".5" and "1." are typed too
+  if (s === undefined) {
+    if (required) throw new UserError(`Thiếu ${label}`);
+    return undefined;
   }
-  const digits = Number(c.point_digits) || 5;
-  const point = 10 ** -digits;
-  const price = given.price ? String(given.price) : (side === 'buy' ? t.ask : t.bid).toFixed(digits);
-  let deviation = given.deviation !== undefined && given.deviation !== '' ? Number(given.deviation) : NaN;
-  if (!Number.isFinite(deviation)) {
-    const envDev = Number(process.env.EXN_DEFAULT_DEVIATION);
-    const spreadPts = t ? Math.round((t.ask - t.bid) / point) : 0;
-    deviation = Number.isFinite(envDev) && envDev > 0 ? envDev : Math.max(20, spreadPts * 2);
-  }
-  // DeviationString / InstrumentPriceString are JSON strings in the spec
-  return { price, deviation: String(Math.max(0, Math.round(deviation))) };
+  if (!/^\d{1,12}(\.\d{1,10})?$/.test(s) || !(zero || Number(s) > 0)) throw new UserError(`${label} không hợp lệ: ${s.slice(0, 20)}`);
+  return s;
 }
+function symbolOf(s, v) {
+  if (!s.instruments.has(v)) throw new UserError('Symbol không hợp lệ');
+  return v;
+}
+function sideOf(v) {
+  if (v !== 'buy' && v !== 'sell') throw new UserError('side phải là buy/sell');
+  return v;
+}
+function idOf(v, label) {
+  const s = String(v);
+  if (!/^[\w-][\w.:-]{0,63}$/.test(s)) throw new UserError(`${label} không hợp lệ`);
+  return s;
+}
+const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+
+/* ------------------------------------------------------------------ */
+/* Market data                                                         */
+/* ------------------------------------------------------------------ */
+app.get('/api/conditions/:sym', auth, async (req, res) => {
+  if (!req.s.instruments.has(req.params.sym)) return res.status(404).json({ error: 'Không có symbol này' });
+  res.json(await req.s.hub.cond(req.params.sym));
+});
+
+// Specs of several symbols. Exness allows 4 of these requests per second, so answer with what is there after a
+// moment and let the page ask again for the rest.
+app.get('/api/conditions', auth, async (req, res) => {
+  const { hub, instruments } = req.s;
+  const conditions = {};
+  const pending = new Set(list(req.query.syms).filter((sym) => instruments.has(sym)).slice(0, 100));
+  const all = Promise.all([...pending].map(async (sym) => {
+    try { conditions[sym] = await hub.cond(sym); } catch { /* the page shows this symbol without specs */ }
+    pending.delete(sym);
+  }));
+  let timer;
+  await Promise.race([all, new Promise((r) => { timer = setTimeout(r, 700); })]);
+  clearTimeout(timer);
+  res.json({ conditions, pending: [...pending] });
+});
 
 const TF_SEC = {
   S1: 1, S5: 5, S15: 15, M1: 60, M3: 180, M5: 300, M10: 600, M15: 900, M30: 1800,
@@ -471,147 +297,133 @@ app.get('/api/candles', auth, async (req, res) => {
   const { instrument, timeframe = 'M15', price_type = 'bid' } = req.query;
   const count = Math.max(1, Math.min(1000, Number(req.query.count) || 500));
   if (!req.s.instruments.has(instrument)) return res.status(404).json({ error: 'Không có symbol này' });
-  if (!TF_SEC[timeframe]) return res.status(400).json({ error: 'Timeframe không hợp lệ' });
+  if (!Object.hasOwn(TF_SEC, timeframe)) throw new UserError('Timeframe không hợp lệ');
+  if (!/^[a-z]{2,6}$/.test(price_type)) throw new UserError('price_type không hợp lệ');
   const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  let r;
+  const get = (q) => req.s.client.candles({ instrument, timeframe, price_type, ...q });
   if (req.query.to) {
     // older page: candles before `to`
-    r = await req.s.client.candles({ instrument, timeframe, price_type, from: req.query.to, count: -count });
-  } else {
-    try {
-      r = await req.s.client.candles({ instrument, timeframe, price_type, from: iso(Date.now()), count: -count });
-    } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 400) throw e;
-      // fallback: forward range (weekend gaps may shorten the result)
-      const span = TF_SEC[timeframe] * 1000 * count * 1.6;
-      r = await req.s.client.candles({ instrument, timeframe, price_type, from: iso(Date.now() - span), count });
-    }
+    const to = Date.parse(req.query.to);
+    if (!Number.isFinite(to)) throw new UserError('Thời điểm không hợp lệ');
+    return res.json(await get({ from: iso(to), count: -count }));
   }
-  res.json(r);
+  try {
+    res.json(await get({ from: iso(Date.now()), count: -count }));
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 400) throw e;
+    // fallback: forward range (weekend gaps may shorten the result)
+    res.json(await get({ from: iso(Date.now() - TF_SEC[timeframe] * 1000 * count * 1.6), count }));
+  }
 });
 
-app.get('/api/snapshot', auth, async (req, res) => res.json(await req.s.client.snapshot()));
+app.get('/api/snapshot', auth, async (req, res) => res.json(await req.s.hub.snapshot(req.s.client)));
+
+/* ------------------------------------------------------------------ */
+/* Trading                                                             */
+/* ------------------------------------------------------------------ */
+/**
+ * Instant execution (exec_mode "instant") requires a requested price + deviation.
+ * side = the side of the deal being executed (buy fills at ask, sell fills at bid).
+ */
+async function instantParams(s, instrument, side, given = {}) {
+  const c = await s.hub.cond(instrument);
+  const instant = String(c.exec_mode || s.account?.settings?.execution_mode || '').toLowerCase() === 'instant';
+  if (!instant) return {};
+  const asked = num(given.price, 'giá');
+  const t = s.hub.lastTicks.get(instrument);
+  if (!asked && (!t || Date.now() - Date.parse(t.timestamp) > 120e3)) {
+    throw new UserError(`Chưa có giá realtime cho ${instrument} (thị trường đóng cửa hoặc stream chưa kết nối)`);
+  }
+  const digits = Number(c.point_digits) || 5;
+  const point = 10 ** -digits;
+  const price = asked || (side === 'buy' ? t.ask : t.bid).toFixed(digits);
+  let deviation = str(given.deviation) === undefined ? NaN : Number(given.deviation);
+  if (!Number.isFinite(deviation)) {
+    const envDev = Number(process.env.EXN_DEFAULT_DEVIATION);
+    const spreadPts = t ? Math.round((t.ask - t.bid) / point) : 0;
+    deviation = envDev > 0 ? envDev : Math.max(20, spreadPts * 2);
+  }
+  // DeviationString / InstrumentPriceString are JSON strings in the spec
+  return { price, deviation: String(Math.max(0, Math.round(deviation))) };
+}
+
+// Closing a buy sells at bid; closing a sell buys at ask. A position on a symbol that is no longer tradable is not
+// in the list, and must still be closable.
+async function closeParams(s, instrument, direction, given) {
+  if (!s.instruments.has(instrument) || (direction !== 'buy' && direction !== 'sell')) return {};
+  return instantParams(s, instrument, direction === 'buy' ? 'sell' : 'buy', given);
+}
 
 app.post('/api/positions', auth, async (req, res) => {
   const b = req.body || {};
-  const { instrument, side, volume, stop_loss_price, take_profit_price, comment } = b;
-  if (!req.s.instruments.has(instrument)) throw new UserError('Symbol không hợp lệ');
-  if (side !== 'buy' && side !== 'sell') throw new UserError('side phải là buy/sell');
-  const { price, deviation } = await instantParams(req.s, instrument, side, b);
-  console.log(`[${req.s.client.accountId}] open ${side} ${volume} ${instrument}${price ? ` @${price} dev ${deviation}` : ''}`);
-  res.status(202).json(
-    await req.s.client.openPosition(
-      clean({ instrument, side, volume: str(volume), stop_loss_price: str(stop_loss_price), take_profit_price: str(take_profit_price), price: str(price), deviation, comment }),
-    ),
-  );
+  const order = clean({
+    instrument: symbolOf(req.s, b.instrument),
+    side: sideOf(b.side),
+    volume: num(b.volume, 'khối lượng', { required: true }),
+    stop_loss_price: num(b.stop_loss_price, 'SL', { zero: true }),
+    take_profit_price: num(b.take_profit_price, 'TP', { zero: true }),
+    comment: str(b.comment),
+  });
+  const instant = await instantParams(req.s, order.instrument, order.side, b);
+  console.log(`[${req.s.client.accountId}] open ${order.side} ${order.volume} ${order.instrument}${instant.price ? ` @${instant.price} dev ${instant.deviation}` : ''}`);
+  res.status(202).json(await req.s.client.openPosition({ ...order, ...instant }));
 });
 
 app.post('/api/orders', auth, async (req, res) => {
   const b = req.body || {};
-  const body =
-    b.type === 'sltp'
-      ? clean({ type: 'sltp', position_id: String(b.position_id), stop_loss_price: str(b.stop_loss_price), take_profit_price: str(b.take_profit_price), comment: b.comment })
-      : clean({ type: b.type, instrument: b.instrument, side: b.side, volume: str(b.volume), price: str(b.price), stop_loss_price: str(b.stop_loss_price), take_profit_price: str(b.take_profit_price), comment: b.comment });
-  res.status(202).json(await req.s.client.placeOrder(body));
+  const common = {
+    stop_loss_price: num(b.stop_loss_price, 'SL', { zero: true }),
+    take_profit_price: num(b.take_profit_price, 'TP', { zero: true }),
+    comment: str(b.comment),
+  };
+  let body;
+  if (b.type === 'sltp') {
+    if (!common.stop_loss_price && !common.take_profit_price) throw new UserError('Nhập SL hoặc TP');
+    body = { type: 'sltp', position_id: idOf(b.position_id, 'Mã lệnh'), ...common };
+  } else {
+    if (b.type !== 'limit' && b.type !== 'stop') throw new UserError('Loại lệnh không hợp lệ');
+    body = {
+      type: b.type,
+      instrument: symbolOf(req.s, b.instrument),
+      side: sideOf(b.side),
+      volume: num(b.volume, 'khối lượng', { required: true }),
+      price: num(b.price, 'giá đặt', { required: true }),
+      ...common,
+    };
+  }
+  res.status(202).json(await req.s.client.placeOrder(clean(body)));
 });
 
 app.patch('/api/orders/:id', auth, async (req, res) => {
   const b = req.body || {};
-  const body = {};
-  for (const k of ['price', 'stop_loss_price', 'take_profit_price']) {
-    if (b[k] === null) body[k] = null;
-    else if (b[k] !== undefined && b[k] !== '') body[k] = String(b[k]);
-  }
-  res.status(202).json(await req.s.client.modifyOrder(req.params.id, body));
+  // null removes a level, '' or a missing field leaves it as it is
+  const level = (v, label) => (v === null ? null : num(v, label, { zero: true }));
+  const body = clean({
+    price: num(b.price, 'giá đặt'),
+    stop_loss_price: level(b.stop_loss_price, 'SL'),
+    take_profit_price: level(b.take_profit_price, 'TP'),
+  });
+  res.status(202).json(await req.s.client.modifyOrder(idOf(req.params.id, 'Mã lệnh'), body));
 });
 
-app.delete('/api/orders/:id', auth, async (req, res) => res.status(202).json(await req.s.client.cancelOrder(req.params.id)));
+app.delete('/api/orders/:id', auth, async (req, res) => {
+  res.status(202).json(await req.s.client.cancelOrder(idOf(req.params.id, 'Mã lệnh')));
+});
 
 app.delete('/api/positions/:id', auth, async (req, res) => {
-  const { instrument, direction } = req.query;
-  let extra = {};
-  if (instrument && req.s.instruments.has(instrument) && (direction === 'buy' || direction === 'sell')) {
-    // closing a buy sells at bid; closing a sell buys at ask
-    extra = await instantParams(req.s, instrument, direction === 'buy' ? 'sell' : 'buy', req.query);
-  }
-  console.log(`[${req.s.client.accountId}] close #${req.params.id} ${req.query.volume || 'all'}${extra.price ? ` @${extra.price} dev ${extra.deviation}` : ''}`);
-  res.status(202).json(await req.s.client.closePosition(req.params.id, { volume: str(req.query.volume), ...extra }));
+  const id = idOf(req.params.id, 'Mã lệnh');
+  const volume = num(req.query.volume, 'khối lượng');
+  const instant = await closeParams(req.s, req.query.instrument, req.query.direction, req.query);
+  console.log(`[${req.s.client.accountId}] close #${id} ${volume || 'all'}${instant.price ? ` @${instant.price} dev ${instant.deviation}` : ''}`);
+  res.status(202).json(await req.s.client.closePosition(id, { volume, ...instant }));
 });
 
-app.get('/api/operations/:id', auth, async (req, res) => res.json(await req.s.client.operation(req.params.id)));
+app.get('/api/operations/:id', auth, async (req, res) => res.json(await req.s.client.operation(idOf(req.params.id, 'Mã'))));
 
-// Exness rejects a from/to range longer than its history window (code 3004), so a long range
-// is fetched in chunks, newest first, following each chunk's cursor to the end.
-const HIST_CHUNK_MS = 7 * 86400e3;
-const HIST_MIN_CHUNK_MS = 3600e3; // near the history depth limit, lose at most this much
-const HIST_MAX_PAGES = 50; // per chunk, guards against a cursor that never ends
-const isRangeError = (e) => e instanceof ApiError && Number(e.code) === 3004;
-const isoSec = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
-
-async function fetchHistoryRange(s, kind, fromMs, toMs, { limit, instrument }) {
-  const call = (q) => (kind === 'deals' ? s.client.dealsHistory(q) : s.client.ordersHistory(q));
-  const items = [];
-  let truncated = false;
-  let end = toMs;
-  let chunk = s.histChunkMs || HIST_CHUNK_MS;
-  while (end > fromMs) {
-    const start = Math.max(fromMs, end - chunk);
-    let page;
-    try {
-      page = await call({ from: isoSec(start), to: isoSec(end), limit, instrument });
-    } catch (e) {
-      if (!isRangeError(e)) throw e;
-      if (chunk > HIST_MIN_CHUNK_MS) {
-        chunk = Math.max(HIST_MIN_CHUNK_MS, Math.floor(chunk / 2));
-        // the newest chunk cannot hit the depth limit, so its failure is about range length: remember it
-        if (end === toMs) s.histChunkMs = chunk;
-        continue; // retry this end with a smaller chunk
-      }
-      truncated = true; // older than the history depth Exness allows
-      break;
-    }
-    const got = [...((page && page.items) || [])];
-    for (let n = 0; page && page.has_more && page.next_cursor && n < HIST_MAX_PAGES; n++) {
-      page = await call({ cursor: page.next_cursor, limit });
-      got.push(...((page && page.items) || []));
-    }
-    items.push(...got);
-    end = start;
-  }
-  const t = (x) => Date.parse(x.event_time || (x.deal || x.order || x).create_time || '') || 0;
-  const seen = new Set();
-  const out = items
-    .filter((x) => {
-      const o = x.deal || x.order || x;
-      const id = `${x.event_time || ''}|${o.deal_id || o.order_id || o.id || ''}`;
-      if (seen.has(id)) return false; // chunk borders are inclusive on both sides
-      seen.add(id);
-      return true;
-    })
-    .sort((a, b) => t(a) - t(b));
-  return { items: out, has_more: false, ...(truncated ? { truncated: true } : {}) };
-}
-
-app.get('/api/history/:kind', auth, async (req, res) => {
-  const { kind } = req.params;
-  if (kind !== 'deals' && kind !== 'orders') return res.status(404).end();
-  const { from, to, cursor, limit, instrument } = req.query;
-  if (cursor) {
-    const q = { cursor, limit };
-    return res.json(await (kind === 'deals' ? req.s.client.dealsHistory(q) : req.s.client.ordersHistory(q)));
-  }
-  const fromMs = Date.parse(from);
-  const toMs = to ? Date.parse(to) : Date.now();
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
-    return res.status(400).json({ error: 'Khoảng thời gian không hợp lệ' });
-  }
-  res.json(await fetchHistoryRange(req.s, kind, fromMs, toMs, { limit, instrument }));
-});
-
-// Bulk close / cancel / SL. Each phase runs up to BULK_CONCURRENCY requests at once; the client
-// throttle (Limiter) still keeps every call within the account's rate limits.
-const BULK_CONCURRENCY = 4;
-async function pool(items, n, fn) {
+// Bulk close / cancel / SL, all three at once. Each kind has its own rate limit at Exness and the client's Limiter
+// keeps every call within it, so closing never waits for a long list of cancellations.
+const BULK_CONCURRENCY = 4; // per kind
+async function pool(items, fn) {
   const out = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -620,91 +432,96 @@ async function pool(items, n, fn) {
       out[i] = await fn(items[i]);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(BULK_CONCURRENCY, items.length) }, worker));
   return out;
 }
 
 app.post('/api/bulk', auth, async (req, res) => {
   const b = req.body || {};
   const s = req.s;
-  const list = (v) => (Array.isArray(v) ? v.slice(0, 200).filter((x) => x !== null && x !== undefined) : []);
-  const close = list(b.close);
-  const cancel = list(b.cancel);
-  // sl: [{ position_id, order_id?, stop_loss_price }] — set SL (e.g. breakeven), keep TP
-  const sl = list(b.sl);
-  const run = (kind, id, fn) =>
-    fn().then(
-      (r) => ({ kind, id, ok: true, operation_id: r && r.operation_id }),
-      (e) => ({ kind, id, ok: false, error: e.body?.error_message || e.message }),
-    );
-  const results = [
-    ...(await pool(sl, BULK_CONCURRENCY, (x) =>
-      run('sl', String(x.position_id), async () => {
-        const price = str(x.stop_loss_price);
-        if (!price) throw new UserError('Thiếu giá SL');
-        return x.order_id
-          ? s.client.modifyOrder(String(x.order_id), { stop_loss_price: price })
-          : s.client.placeOrder({ type: 'sltp', position_id: String(x.position_id), stop_loss_price: price });
-      }),
-    )),
-    ...(await pool(cancel, BULK_CONCURRENCY, (id) => run('cancel', String(id), () => s.client.cancelOrder(String(id))))),
-    ...(await pool(close, BULK_CONCURRENCY, (p) =>
-      run('close', String(p.id), async () => {
-        let extra = {};
-        if (p.instrument && s.instruments.has(p.instrument) && (p.direction === 'buy' || p.direction === 'sell')) {
-          extra = await instantParams(s, p.instrument, p.direction === 'buy' ? 'sell' : 'buy');
-        }
-        return s.client.closePosition(String(p.id), extra);
-      }),
-    )),
-  ];
+  const items = (v) => (Array.isArray(v) ? v.slice(0, 200).filter((x) => x !== null && x !== undefined) : []);
+  const run = async (kind, id, fn) => {
+    try {
+      const r = await fn();
+      return { kind, id: String(id), ok: true, operation_id: r && r.operation_id };
+    } catch (e) {
+      return { kind, id: String(id), ok: false, error: e.body?.error_message || e.message };
+    }
+  };
+  const results = (await Promise.all([
+    // [{ position_id, order_id?, stop_loss_price }] — set SL (e.g. breakeven), keep TP
+    pool(items(b.sl), (x) => run('sl', x.position_id, async () => {
+      const level = { stop_loss_price: num(x.stop_loss_price, 'giá SL', { required: true }) };
+      return x.order_id
+        ? s.client.modifyOrder(idOf(x.order_id, 'Mã lệnh'), level)
+        : s.client.placeOrder({ type: 'sltp', position_id: idOf(x.position_id, 'Mã lệnh'), ...level });
+    })),
+    pool(items(b.cancel), (id) => run('cancel', id, async () => s.client.cancelOrder(idOf(id, 'Mã lệnh')))),
+    pool(items(b.close), (p) => run('close', p.id, async () => s.client.closePosition(idOf(p.id, 'Mã lệnh'), await closeParams(s, p.instrument, p.direction)))),
+  ])).flat();
   console.log(`[${s.client.accountId}] bulk: ${results.filter((r) => r.ok).length}/${results.length} ok`);
   res.json({ results });
 });
 
-function str(v) {
-  return v === undefined || v === null || v === '' ? undefined : String(v);
-}
-function clean(o) {
-  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
-}
+/* ------------------------------------------------------------------ */
+/* History                                                             */
+/* ------------------------------------------------------------------ */
+const HISTORY = new Map([
+  ['deals', { method: 'dealsHistory', op: 'getDealsHistory' }],
+  ['orders', { method: 'ordersHistory', op: 'getOrdersHistory' }],
+]);
+
+app.get('/api/history/:kind', auth, async (req, res) => {
+  const { kind } = req.params;
+  const h = HISTORY.get(kind);
+  if (!h) return res.status(404).end();
+  const { client, hub } = req.s;
+  const { from, to, instrument } = req.query;
+  const fromMs = Date.parse(from);
+  const toMs = to ? Date.parse(to) : Date.now();
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) throw new UserError('Khoảng thời gian không hợp lệ');
+  const fetch = (a, b) => fetchRange((q) => client[h.method](q), a, b, {
+    instrument, limits: client.methodLimits(h.op), memo: (hub.historyMemo[kind] ??= {}),
+  });
+  let r;
+  if (kind === 'deals' && !instrument) r = await hub.deals.range(fetch, fromMs, toMs);
+  else {
+    const { items, reached } = await fetch(fromMs, toMs);
+    r = { items, truncated: fromMs < reached };
+  }
+  res.json({ items: r.items, has_more: false, ...(r.truncated ? { truncated: true } : {}) });
+});
+
+app.use('/api', (req, res) => res.status(404).end());
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  const status = err instanceof ApiError ? (err.status >= 500 ? 502 : err.status) : err.status || 500;
-  if (status >= 500) console.error(err);
-  else console.warn(`${req.method} ${req.path} -> ${status}: ${err.message}`, err.body ? JSON.stringify(err.body) : '');
-  const b = err.body && typeof err.body === 'object' ? err.body : {};
-  const msg = [b.error_message || err.message, b.description].filter(Boolean).join(' – ');
-  res.status(status).json({ error: msg, code: err.code, body: err.body });
+  let status = err.status || 500;
+  if (err instanceof ApiError) {
+    // 401 from us means "log in again"; Exness refusing the API key is a different matter
+    status = status >= 500 || status < 400 || status === 401 ? 502 : status;
+  }
+  if (status >= 500 && !(err instanceof NetError) && status !== 503) console.error(err);
+  else console.warn(`${req.method} ${req.path} -> ${status}: ${err.message}`, err.body && err instanceof ApiError ? JSON.stringify(err.body) : '');
+  const b = err instanceof ApiError && err.body && typeof err.body === 'object' ? err.body : {};
+  // unknown: a trading call that may or may not have gone through; the page reloads its orders
+  const doubt = err.unknown && err instanceof ApiError ? 'chưa rõ lệnh đã được thực hiện hay chưa' : ''; // a NetError says so itself
+  const msg = [b.error_message || err.message, b.description, doubt].filter(Boolean).join(' – ');
+  res.status(status).json({ error: msg, code: err.code, ...(err.unknown ? { unknown: true } : {}), ...(err instanceof ApiError ? { body: err.body } : {}) });
 });
 
 /* ------------------------------------------------------------------ */
 /* Browser WebSocket bridge                                            */
 /* ------------------------------------------------------------------ */
 const server = http.createServer(app);
+// Longer than a reverse proxy keeps its connections to us (Caddy: 2 min). The other way round, the proxy could send
+// an order on a connection we are just closing.
+server.keepAliveTimeout = 125e3;
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
-
-// Never throws: a malformed Cookie header must not crash the process.
-function cookieValue(header, name) {
-  for (const part of String(header || '').split(';')) {
-    const i = part.indexOf('=');
-    if (i < 0 || part.slice(0, i).trim() !== name) continue;
-    const raw = part.slice(i + 1).trim();
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-  return undefined;
-}
 
 // Cross-site WebSocket hijacking guard: the browser's Origin must match this server's host
 // (or one listed in ALLOWED_ORIGINS, comma-separated full origins).
-const ALLOWED_ORIGINS = new Set(
-  (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
-);
+const ALLOWED_ORIGINS = new Set(list(process.env.ALLOWED_ORIGINS).map((s) => s.replace(/\/+$/, '')));
 function originOk(req) {
   const origin = req.headers.origin;
   if (!origin) return false;
@@ -729,17 +546,16 @@ server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   try {
     if (!req.url || !req.url.startsWith('/ws') || new URL(req.url, 'http://x').pathname !== '/ws') return socket.destroy();
-    if (!originOk(req)) return reject(socket, 403, 'Forbidden');
-    const sid = cookieValue(req.headers.cookie, COOKIE);
-    getSession(sid)
+    if (!originOk(req) || (LOCAL_ONLY && notLocal(req))) return reject(socket, 403, 'Forbidden');
+    sessions.get(sessionId(req))
       .then((s) => {
         if (socket.destroyed) return;
         if (!s) return reject(socket, 401, 'Unauthorized');
-        acceptSocket(s, req, socket, head);
+        wss.handleUpgrade(req, socket, head, (ws) => acceptSocket(s, ws));
       })
       .catch((e) => {
         console.error('ws upgrade failed:', e && e.message);
-        reject(socket, 500, 'Internal Server Error');
+        reject(socket, 503, 'Service Unavailable');
       });
   } catch (e) {
     console.error('ws upgrade error:', e && e.message);
@@ -747,41 +563,25 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-function acceptSocket(s, req, socket, head) {
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.subs = new Set();
-    ws.isAlive = true;
-    s.sockets.add(ws);
-    s.hub.clients.add(ws);
-    s.touch();
-    s.hub.ensureStreams();
-    ws.send(JSON.stringify(s.hub.status()));
-    // last ticks are sent per instrument once the client subscribes
-    ws.on('pong', () => (ws.isAlive = true));
-    ws.on('error', (e) => console.warn('browser ws error:', e.message));
-    ws.on('message', (buf) => {
-      let m;
-      try {
-        m = JSON.parse(buf.toString());
-      } catch {
-        return;
-      }
-      if (!m || typeof m !== 'object') return;
-      if (m.type === 'subscribe' && Array.isArray(m.instruments)) {
-        const prev = ws.subs;
-        ws.subs = new Set(m.instruments.filter((i) => typeof i === 'string' && s.instruments.has(i)).slice(0, 100));
-        s.hub.syncTickSubs();
-        for (const i of ws.subs) {
-          if (prev.has(i)) continue;
-          const t = s.lastTicks.get(i);
-          if (t) ws.send(JSON.stringify({ t: 'tick', d: t }));
-        }
-      }
-    });
-    ws.on('close', () => {
-      s.sockets.delete(ws);
-      s.hub.dropClient(ws);
-    });
+function acceptSocket(s, ws) {
+  ws.isAlive = true;
+  s.sockets.add(ws);
+  s.touch();
+  s.hub.addClient(ws);
+  ws.on('pong', () => (ws.isAlive = true));
+  ws.on('error', (e) => console.warn('browser ws error:', e.message));
+  ws.on('message', (buf) => {
+    let m;
+    try {
+      m = JSON.parse(buf.toString());
+    } catch {
+      return;
+    }
+    if (m && m.type === 'subscribe' && Array.isArray(m.instruments)) s.hub.subscribe(ws, m.instruments, m.batch === true);
+  });
+  ws.on('close', () => {
+    s.sockets.delete(ws);
+    s.hub.dropClient(ws);
   });
 }
 
@@ -804,7 +604,7 @@ process.on('uncaughtException', (e) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Exness WebTrader listening on http://${HOST}:${PORT}`);
+  console.log(`Exness WebTrader listening on http://${HOST}:${server.address().port}`);
   if (MOCK) console.warn('🧪 MOCK=1: dữ liệu giả, không gọi Exness.');
-  if (!APP_PASSWORD) console.warn('⚠️  APP_PASSWORD chưa đặt — nên đặt khi chạy trên VPS.');
+  else if (LOCAL_ONLY) console.warn('⚠️  Chưa có APP_PASSWORD đủ mạnh: app chỉ phục vụ http://localhost trên máy này.');
 });

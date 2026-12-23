@@ -5,19 +5,25 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const DIR = path.join(__dirname, '..', 'data');
+const DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const FILE = path.join(DIR, 'sessions.json');
 const SECRET_FILE = path.join(DIR, '.secret');
+let secret = null; // both files are read once, then served from memory
+let sessions = null;
 
 function ensureDir() {
   fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
 }
 
 function key() {
-  if (process.env.SESSION_SECRET) return crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest();
-  ensureDir();
-  if (!fs.existsSync(SECRET_FILE)) fs.writeFileSync(SECRET_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
-  return Buffer.from(fs.readFileSync(SECRET_FILE, 'utf8').trim(), 'hex');
+  if (secret) return secret;
+  if (process.env.SESSION_SECRET) secret = crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest();
+  else {
+    ensureDir();
+    if (!fs.existsSync(SECRET_FILE)) fs.writeFileSync(SECRET_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+    secret = Buffer.from(fs.readFileSync(SECRET_FILE, 'utf8').trim(), 'hex');
+  }
+  return secret;
 }
 
 function encrypt(obj) {
@@ -37,32 +43,33 @@ function decrypt(s) {
 // session ids are stored hashed so the file alone can't be used as a cookie
 const hashId = (id) => crypto.createHash('sha256').update(id).digest('base64url');
 
-function readAll() {
+function all() {
+  if (sessions) return sessions;
   try {
-    return JSON.parse(fs.readFileSync(FILE, 'utf8'));
+    sessions = JSON.parse(fs.readFileSync(FILE, 'utf8')) || {};
   } catch {
-    return {};
+    sessions = {};
   }
+  return sessions;
 }
 
-function writeAll(all) {
+function write(next) {
   ensureDir();
   const tmp = FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
   fs.renameSync(tmp, FILE);
+  sessions = next;
 }
 
 function save(id, creds, ttlMs) {
-  const all = readAll();
   const now = Date.now();
-  for (const [k, v] of Object.entries(all)) if (v.exp < now) delete all[k];
-  all[hashId(id)] = { exp: now + ttlMs, data: encrypt(creds) };
-  writeAll(all);
+  const next = Object.fromEntries(Object.entries(all()).filter(([, v]) => v.exp >= now));
+  next[hashId(id)] = { exp: now + ttlMs, data: encrypt(creds) };
+  write(next);
 }
 
 function load(id) {
-  const all = readAll();
-  const e = all[hashId(id)];
+  const e = all()[hashId(id)];
   if (!e || e.exp < Date.now()) return null;
   try {
     return decrypt(e.data);
@@ -72,11 +79,12 @@ function load(id) {
 }
 
 function remove(id) {
-  const all = readAll();
-  if (all[hashId(id)]) {
-    delete all[hashId(id)];
-    writeAll(all);
-  }
+  const { [hashId(id)]: gone, ...rest } = all();
+  if (gone) write(rest);
 }
 
-module.exports = { save, load, remove };
+function clear() {
+  if (Object.keys(all()).length) write({});
+}
+
+module.exports = { key, save, load, remove, clear };

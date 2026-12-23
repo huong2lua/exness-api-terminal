@@ -117,8 +117,9 @@ main { flex: 1; overflow: hidden; position: relative; }
 .chart { flex: 1; min-height: 200px; }
 .chart-wrap { flex: 1; position: relative; min-height: 200px; display: flex; }
 .chart-wrap .chart { flex: 1; min-width: 0; overflow: hidden; } /* lets the chart shrink when side panels reappear */
-.countdown { position: absolute; z-index: 3; pointer-events: none; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+.countdown { position: absolute; right: 0; z-index: 3; pointer-events: none; text-align: center; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
   background: var(--tip-bg); color: var(--tip-text); border: 1px solid var(--line); padding: 1px 5px; border-radius: 3px; transform: translateY(2px); }
+.chip.on-chart { position: absolute; top: 6px; left: 8px; z-index: 3; font-size: 12px; } /* the phone's toolbar has no room left */
 .chart-trade { padding: 6px 10px 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
 .ct-mode { display: flex; gap: 8px; align-items: center; }
 .seg.mini { margin: 0; flex: none; }
@@ -160,6 +161,7 @@ main { flex: 1; overflow: hidden; position: relative; }
 .kv { padding: 8px 14px 16px; display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; font-size: 14px; }
 .kv span:nth-child(odd) { color: var(--muted); } .kv span:nth-child(even) { text-align: right; word-break: break-all; }
 #view-settings .btn { margin: 0 14px; width: calc(100% - 28px); }
+#view-settings #logoutAllBtn { margin-top: 10px; }
 
 /* sheets */
 .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 20; }
@@ -234,3 +236,9 @@ html { background: var(--bg2); }
 .lrow .gh:hover { background: var(--g); color: var(--bg); }
 .lrow.top { z-index: 1; }
 .lrow:hover { z-index: 2; }
+
+/* No connection: these prices are old. Fades in late, so a quick reconnect does not flicker. */
+#quoteList .px { transition: opacity .3s, color .3s; }
+.btn b, .top-center, .line-tags, .pos .pnl, [data-f=cur] { transition: opacity .3s; } /* a color transition here would redraw for 0.3 s on every price */
+.stale #quoteList .px, .stale .btn b, .stale .top-center, .stale .line-tags,
+.stale #positionList .pnl, .stale [data-f=cur] { opacity: .4; transition: opacity .3s 1.2s; }

@@ -1,0 +1,25 @@
+# HTTPS cho VPS không có tên miền: chứng chỉ Let's Encrypt cấp thẳng cho địa chỉ IP.
+#
+# 1. Thay 203.0.113.10 bằng IP của VPS (2 chỗ).
+# 2. Chép vào /etc/caddy/Caddyfile, rồi chạy: sudo systemctl reload caddy
+# Cần Caddy 2.11 trở lên (xem bằng: caddy version), cổng 80 và 443 mở ra Internet.
+{
+	# Mở https://<IP> thì trình duyệt không gửi tên máy chủ, nên phải nói trước cho Caddy dùng chứng chỉ nào
+	default_sni 203.0.113.10
+}
+
+203.0.113.10 {
+	tls {
+		issuer acme {
+			# loại duy nhất cấp được cho IP; hạn khoảng 6 ngày, Caddy tự gia hạn
+			profile shortlived
+		}
+	}
+	reverse_proxy 127.0.0.1:3000
+}
+
+# Có tên miền thì xoá hết phần trên và chỉ cần:
+#
+# trade.ten-mien-cua-ban.com {
+# 	reverse_proxy 127.0.0.1:3000
+# }

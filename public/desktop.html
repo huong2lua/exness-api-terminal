@@ -19,6 +19,9 @@
       <label id="appPassRow" class="hidden">Mật khẩu ứng dụng
         <input name="appPassword" type="password" autocomplete="current-password">
       </label>
+      <label id="totpRow" class="hidden">Mã 6 số
+        <input name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123456">
+      </label>
       <div id="credFields">
         <label>API key
           <input name="apiKey" placeholder="exnsk-..." autocapitalize="off" spellcheck="false">
@@ -43,7 +46,7 @@
       <label class="check"><input type="checkbox" name="remember" checked> Ghi nhớ đăng nhập trên thiết bị này</label>
       <button type="submit" class="btn primary block" id="loginBtn">Đăng nhập</button>
       <p id="loginErr" class="err small"></p>
-      <p class="muted tiny">Key chỉ được giữ trong RAM của server (Node.js) để ký request, không lưu trên trình duyệt.</p>
+      <p class="muted tiny">API secret không lưu trên trình duyệt. Nếu chọn ghi nhớ, server giữ bản đã mã hoá để tự đăng nhập lại; nếu không, chỉ giữ trong RAM.</p>
     </form>
   </section>
 
@@ -55,7 +58,7 @@
       <div id="dPnl" class="d-pnl"></div>
       <div class="d-head-right">
         <span id="connDot" class="dot" title="Kết nối"></span>
-        <span class="muted tiny d-keys" title="Phím tắt: Shift+B mua · Shift+S bán · 1–9 đổi khung thời gian · ↑↓ đổi lot · L ẩn/hiện lệnh · Q ẩn/hiện báo giá · Alt+R reset chart · Esc huỷ">⌨ Phím tắt</span>
+        <span class="muted tiny d-keys" title="Phím tắt: Shift+B mua · Shift+S bán · 1–9 đổi khung thời gian · ↑↓ đổi lot · L ẩn/hiện lệnh · P ẩn/hiện Bid/Ask, spread · Q ẩn/hiện báo giá · Alt+R reset chart · Esc huỷ">⌨ Phím tắt</span>
         <select id="dTheme" class="d-theme" title="Giao diện">
           <option value="system">🖥 Theo hệ thống</option><option value="light">☀️ Sáng</option><option value="dark">🌙 Tối</option>
         </select>
@@ -85,6 +88,7 @@
           <button id="dChartSym" class="chip strong">—</button>
           <div id="dTfBar" class="tfbar"></div>
           <button id="dLinesToggle" class="chip" title="Ẩn/hiện lệnh trên biểu đồ (phím L)">Lệnh</button>
+          <button id="dSpreadToggle" class="chip" title="Ẩn/hiện giá Bid/Ask và spread (phím P)">Spread</button>
           <button id="dChartReset" class="chip" title="Đặt lại khung nhìn biểu đồ (Alt+R)">⟲ Reset</button>
         </div>
         <div class="chart-ohlc" id="dOhlc"></div>
@@ -124,6 +128,7 @@
         </form>
         <div class="d-panel-title">Tài khoản</div>
         <div class="kv d-acct" id="dSummary"></div>
+        <button id="dLogoutAll" class="chip d-logout-all">Đăng xuất mọi thiết bị</button>
       </aside>
 
       <div class="d-split" id="dSplit" title="Kéo để đổi chiều cao"></div>
@@ -168,7 +173,6 @@
               <thead><tr><th>Thời gian</th><th>Symbol</th><th>#Deal</th><th>#Lệnh</th><th>Loại</th><th>Hướng</th><th class="num">Lot</th><th class="num">Giá mở</th><th class="num">Giá đóng/khớp</th><th class="num">Lãi/lỗ</th></tr></thead>
               <tbody id="dHistBody"></tbody>
             </table>
-            <button id="dHistMore" class="btn ghost hidden">Tải thêm</button>
           </div>
         </div>
       </section>
@@ -180,8 +184,10 @@
   <div id="dModal" class="d-modal hidden" role="dialog"></div>
   <div id="toasts"></div>
 
-  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/calc.js"></script>
   <script src="/core.js"></script>
+  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/chart.js" data-lib-src="/vendor/lightweight-charts.js"></script>
   <script src="/desktop.js"></script>
 </body>
 </html>

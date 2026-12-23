@@ -1,43 +1,45 @@
-/* WebTrader – mobile UI. Shared logic lives in core.js (window.WT). */
+/* WebTrader – mobile UI. Shared logic lives in core.js and chart.js (window.WT). */
 (() => {
   'use strict';
   const {
-    $, $$, esc, TFS, TF_SEC, TZ, LS, S, hooks,
-    api, toast, digits, fmtP, fmtM, fmtT, fmtDur, sideOf, priceHtml, cond,
-    logout, resubscribe, refreshSnapshot,
-    posPnl, floatingPnl, sltpOf, beCandidates,
-    watchOp, sendMarket, toBar, dedupe, nextCloseMs: coreNextClose,
-    convert, pendingOrders, setPositionSlTp, cancelPending, closePosition, tagLayer, pendLabel, resetChartView, pnlAt, entryDragKind, validSlTp, getTagSide, setTagSide, openInfoFor,
+    $, $$, esc, setText, setClass, LS, S, on,
+    toast, digits, decimals, fmtP, fmtM, fmtT, fmtClock, sideOf, cond, boot, logout, setWatch,
+    posById, orderById, pendingOrders, sltpOf, closePx, posPnl, floatingPnl, accountRows, leverageText, beCandidates, pendingOk,
+    isBusy, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
+    bulkGroup, bulkSize, bulkHtml, bulkRun, loadHistory, openInfoFor, dealTotals, createChart,
   } = window.WT;
 
-  /* ------------------------------------------------------------ core hooks */
-  let rafPending = false;
-  hooks.start = () => {
+  /** Button off until its request is answered. */
+  async function hold(btn, fn) {
+    btn.disabled = true;
+    try { return await fn(); } finally { btn.disabled = false; }
+  }
+
+  /* ------------------------------------------------------------ core events */
+  on('start', () => {
     renderQuotes();
-    renderSettings();
+    setView(S.view);
     // suggest the desktop layout on wide, mouse-driven screens
     if (innerWidth >= 1100 && matchMedia('(pointer: fine)').matches) $('#desktopHint').classList.remove('hidden');
-  };
-  hooks.tick = (t) => {
-    if (S.chart.sym === t.instrument) chartTick(t);
-    if (rafPending) return;
-    rafPending = true;
-    requestAnimationFrame(() => {
-      rafPending = false;
-      updateQuoteRows();
-      if (S.view === 'trade') renderTrade();
-      updateSheetPrices();
-      if (S.view === 'chart') updateChartTradeBar();
-    });
-  };
-  hooks.render = () => renderAll();
-  hooks.account = () => { if (S.view === 'trade') renderTrade(); };
-  hooks.status = () => renderSettings();
-
-  function renderAll() {
+    // the chart library is most of what this page weighs: fetch it once the quotes are on screen
+    setTimeout(() => chart.preload().catch(() => {}), 500);
+  });
+  on('frame', (syms) => {
+    if (S.view === 'quotes') syms.forEach(updateQuote);
+    if (S.view === 'trade') { updateTradeLive(); updateTopPnl(); }
+    if (S.view === 'chart' && syms.has(S.chart.sym)) updateTradeBar();
+    if (sheetUpdater) sheetUpdater();
+  });
+  on('render', () => { if (S.view === 'trade') renderTrade(); });
+  on('account', () => { if (S.view === 'trade') { renderAccount(); updateTopPnl(); } });
+  on('specs', () => {
+    if (S.view === 'quotes') S.watch.forEach(updateQuote);
     if (S.view === 'trade') renderTrade();
-    drawPositionLines();
-  }
+    fitVolume();
+    updateTradeBar();
+  });
+  on('status', () => { if (S.view === 'settings') renderSettings(); });
+  on('busy', () => { updateTradeBar(); lockSheet(); });
 
   /* ------------------------------------------------------------ views */
   const TITLES = { quotes: 'Báo giá', chart: 'Biểu đồ', trade: 'Giao dịch', history: 'Lịch sử', settings: 'Cài đặt' };
@@ -49,46 +51,55 @@
     $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== `view-${v}`));
     $('#topTitle').textContent = TITLES[v];
     $('#topAction').classList.toggle('hidden', !['quotes', 'trade', 'chart'].includes(v));
-    if (v === 'chart') initChart();
+    if (v === 'quotes') S.watch.forEach(updateQuote);
+    if (v === 'chart') openChart();
     if (v === 'trade') renderTrade();
+    if (v === 'history') showHistory(S.hist.days);
+    if (v === 'settings') renderSettings();
     updateTopPnl();
-    if (v === 'history') loadHistory(true);
   }
 
   $('#topAction').addEventListener('click', () => {
-    if (S.view === 'quotes') symbolPicker((sym) => {
-      if (!S.watch.includes(sym)) { S.watch.push(sym); LS.set(S.watchKey, S.watch); cond(sym); renderQuotes(); resubscribe(); }
-    });
+    if (S.view === 'quotes') symbolPicker((sym) => { if (!S.watch.includes(sym)) { setWatch([...S.watch, sym]); renderQuotes(); } });
     else orderSheet(S.view === 'chart' ? S.chart.sym : S.watch[0]);
   });
 
   /* ---- quotes ---- */
+  const quoteRows = new Map(); // symbol → cells of its row
   function renderQuotes() {
     const ul = $('#quoteList');
-    if (!S.watch.length) { ul.innerHTML = '<li class="empty">Bấm ＋ để thêm symbol</li>'; return; }
     ul.innerHTML = S.watch.map((sym) => `
       <li class="q" data-sym="${esc(sym)}">
-        <div><div class="sym">${esc(sym)}</div><div class="sub" data-f="spread">—</div></div>
+        <div><div class="sym">${esc(sym)}</div><div class="sub" data-f="sub">—</div></div>
         <div class="px" data-f="bid">—</div>
         <div class="px" data-f="ask">—</div>
-      </li>`).join('');
-    $$('#quoteList li').forEach((li) => li.addEventListener('click', () => quoteMenu(li.dataset.sym)));
-    updateQuoteRows();
-  }
-
-  function updateQuoteRows() {
-    if (S.view !== 'quotes') return;
-    for (const li of $$('#quoteList li[data-sym]')) {
-      const sym = li.dataset.sym, t = S.ticks.get(sym);
-      if (!t) continue;
-      const prev = S.prevBid.get(sym);
-      const cls = prev === undefined || prev === t.bid ? '' : t.bid > prev ? 'up' : 'down';
-      const b = li.querySelector('[data-f=bid]'), a = li.querySelector('[data-f=ask]');
-      b.innerHTML = priceHtml(sym, t.bid); a.innerHTML = priceHtml(sym, t.ask);
-      if (cls) { b.className = `px ${cls}`; a.className = `px ${cls}`; }
-      const pt = 10 ** -digits(sym);
-      li.querySelector('[data-f=spread]').textContent = `Spread ${Math.round((t.ask - t.bid) / pt)} · ${new Date(t.timestamp).toLocaleTimeString('vi-VN', { hour12: false })}`;
+      </li>`).join('') || '<li class="empty">Bấm ＋ để thêm symbol</li>';
+    quoteRows.clear();
+    for (const li of $$('li[data-sym]', ul)) {
+      quoteRows.set(li.dataset.sym, Object.fromEntries(['sub', 'bid', 'ask'].map((f) => [f, { el: $(`[data-f=${f}]`, li), txt: '' }])));
     }
+    S.watch.forEach(updateQuote);
+  }
+  $('#quoteList').addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-sym]');
+    if (li) quoteMenu(li.dataset.sym);
+  });
+
+  function priceHtml(sym, v) {
+    const s = fmtP(sym, v);
+    // emphasise the big figure, superscript the last digit
+    return digits(sym) >= 3 ? `<small>${s.slice(0, -3)}</small>${s.slice(-3, -1)}<sup>${s.slice(-1)}</sup>` : s;
+  }
+  function updateQuote(sym) {
+    const r = quoteRows.get(sym), t = S.ticks.get(sym);
+    if (!r || !t) return;
+    const prev = S.prevBid.get(sym);
+    for (const k of ['bid', 'ask']) {
+      const html = priceHtml(sym, t[k]);
+      if (html !== r[k].txt) r[k].el.innerHTML = r[k].txt = html;
+      if (prev !== undefined && prev !== t.bid) setClass(r[k].el, `px ${t.bid > prev ? 'up' : 'down'}`);
+    }
+    setText(r.sub.el, `Spread ${WTCalc.spreadPts(t, digits(sym))} · ${fmtClock(t.timestamp)}`);
   }
 
   function quoteMenu(sym) {
@@ -98,15 +109,16 @@
       <button data-a="info">Thông số symbol</button>
       <button data-a="up">Lên đầu danh sách</button>
       <button data-a="rm" class="down">Xoá khỏi danh sách</button></div>`, (el) => {
-      el.querySelector('.menu').addEventListener('click', (e) => {
-        const a = e.target.dataset.a;
+      $('.menu', el).addEventListener('click', (e) => {
+        const { a } = e.target.dataset;
         if (!a) return;
-        if (a === 'order') return orderSheet(sym);
+        if (a === 'order') { orderSheet(sym); return; }
         closeSheet();
-        if (a === 'chart') { S.chart.sym = sym; LS.set('chartSym', sym); setView('chart'); }
+        const others = S.watch.filter((x) => x !== sym);
+        if (a === 'chart') { pickChartSymbol(sym); setView('chart'); }
         if (a === 'info') symbolInfo(sym);
-        if (a === 'up') { S.watch = [sym, ...S.watch.filter((x) => x !== sym)]; LS.set(S.watchKey, S.watch); renderQuotes(); }
-        if (a === 'rm') { S.watch = S.watch.filter((x) => x !== sym); LS.set(S.watchKey, S.watch); renderQuotes(); resubscribe(); }
+        if (a === 'up') { setWatch([sym, ...others]); renderQuotes(); }
+        if (a === 'rm') { setWatch(others); renderQuotes(); }
       });
     });
   }
@@ -121,172 +133,64 @@
 
   function symbolPicker(onPick) {
     openSheet(`<h3>Thêm symbol</h3><input id="symSearch" placeholder="Tìm (vd: EUR, XAU, BTC)" autocapitalize="characters"><ul class="list search-results" id="symResults"></ul>`, (el) => {
-      const inp = el.querySelector('#symSearch'), ul = el.querySelector('#symResults');
-      const draw = () => {
+      const inp = $('#symSearch', el), ul = $('#symResults', el);
+      const list = () => {
         const q = inp.value.trim().toUpperCase();
         const res = S.instruments.filter((i) => i.toUpperCase().includes(q)).slice(0, 80);
         ul.innerHTML = res.map((i) => `<li data-sym="${esc(i)}">${esc(i)} ${S.watch.includes(i) ? '<span class="muted small">✓</span>' : ''}</li>`).join('') || '<li class="empty">Không có kết quả</li>';
       };
-      inp.addEventListener('input', draw);
-      ul.addEventListener('click', (e) => { const li = e.target.closest('li[data-sym]'); if (li) { onPick(li.dataset.sym); closeSheet(); } });
-      draw();
+      inp.addEventListener('input', list);
+      ul.addEventListener('click', (e) => { const li = e.target.closest('li[data-sym]'); if (li) { closeSheet(); onPick(li.dataset.sym); } });
+      list();
       setTimeout(() => inp.focus(), 250);
     });
   }
 
   /* ---- chart ---- */
-  function initChart() {
-    $('#tfBar').innerHTML = TFS.map((tf) => `<button class="chip ${tf === S.chart.tf ? 'on' : ''}" data-tf="${tf}">${tf}</button>`).join('');
-    $('#chartSymbol').textContent = S.chart.sym || '—';
-    if (!S.chart.api) {
-      const el = $('#chart');
-      const LW = window.LightweightCharts;
-      const chart = LW.createChart(el, {
-        autoSize: true,
-        layout: { fontSize: 11, attributionLogo: true },
-        timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 6 },
-        crosshair: { mode: LW.CrosshairMode.Normal },
-        handleScale: { axisPressedMouseMove: true, pinch: true },
-      });
-      chart.applyOptions(WTTheme.chartOptions());
-      const series = chart.addSeries(LW.CandlestickSeries, {
-        upColor: '#2f8cff', downColor: '#f0464b', borderVisible: false, wickUpColor: '#2f8cff', wickDownColor: '#f0464b',
-      });
-      chart.subscribeCrosshairMove((p) => {
-        const d = p && p.seriesData && p.seriesData.get(series);
-        showOhlc(d || S.chart.bars[S.chart.bars.length - 1]);
-      });
-      chart.timeScale().subscribeVisibleLogicalRangeChange((r) => { if (r && r.from < 15) loadOlder(); });
-      S.chart.api = chart;
-      S.chart.series = series;
-      $('#tfBar').addEventListener('click', (e) => {
-        const tf = e.target.dataset.tf;
-        if (!tf || tf === S.chart.tf) return;
-        S.chart.tf = tf; LS.set('chartTf', tf);
-        $$('#tfBar .chip').forEach((c) => c.classList.toggle('on', c.dataset.tf === tf));
-        loadChart();
-      });
-      $('#chartSymbol').addEventListener('click', () => symbolPicker((sym) => {
-        S.chart.sym = sym; LS.set('chartSym', sym); $('#chartSymbol').textContent = sym; resubscribe(); loadChart();
-      }));
-      $('#chartBuy').addEventListener('click', () => quickTrade('buy'));
-      $('#chartSell').addEventListener('click', () => quickTrade('sell'));
-      chart.subscribeClick((p) => {
-        if (S.ct.mode !== 'limit' || !p || !p.point) return;
-        const px = series.coordinateToPrice(p.point.y);
-        if (px !== null && px > 0) setLimitPrice(px);
-      });
-      chart.timeScale().subscribeVisibleLogicalRangeChange(() => requestAnimationFrame(updateCountdown));
-      new ResizeObserver(() => requestAnimationFrame(updateCountdown)).observe($('#chart'));
-      setInterval(updateCountdown, 1000);
-      $('#chartReset').addEventListener('click', () => resetChartView(S.chart));
-      // B/S toggle
-      $('#tradeToggle').addEventListener('click', () => { LS.set('showTrade', !LS.get('showTrade', true)); applyTradeToggle(); });
-      applyTradeToggle();
-      // order/position lines toggle
-      $('#linesToggle').addEventListener('click', () => {
-        LS.set('showLines', !LS.get('showLines', true));
-        $('#linesToggle').classList.toggle('on', LS.get('showLines', true));
-        drawPositionLines();
-        if (S.ct.price !== null) setLimitPrice(S.ct.price);
-      });
-      $('#linesToggle').classList.toggle('on', LS.get('showLines', true));
-      // Market / Limit
-      $('#ctMode').addEventListener('click', (e) => { const m = e.target.dataset.m; if (m) setCtMode(m); });
-      $('#ctPriceBox').addEventListener('click', (e) => {
-        const d = Number(e.target.dataset.d);
-        if (!d) return;
-        const step = 10 ** -digits(S.chart.sym) * 10;
-        const base = S.ct.price ?? (S.ticks.get(S.chart.sym) || {}).bid;
-        if (base) setLimitPrice(base + d * step);
-      });
-      $('#ctPrice').addEventListener('change', (e) => { const v = Number(e.target.value); if (v > 0) setLimitPrice(v); });
-      setCtMode(S.ct.mode);
-      loadChart();
-    } else if (S.chart.loadedFor !== S.chart.sym + S.chart.tf) loadChart();
-    updateChartTradeBar();
+  let limitMode = LS.get('ctMode', 'market') === 'limit';
+  // Buy limit must be below ask, sell limit above bid.
+  const limitOk = (side) => pendingOk(side, 'limit', chart.draftPrice(), S.ticks.get(S.chart.sym));
+
+  const chart = createChart({
+    el: $('#chart'), ohlc: $('#chartOhlc'), countdown: $('#countdown'), tfBar: $('#tfBar'), linesBtn: $('#linesToggle'), spreadBtn: $('#spreadToggle'), resetBtn: $('#chartReset'),
+    rightOffset: 6,
+    dragFrom: 4,
+    visible: () => S.view === 'chart',
+    money: fmtM,
+    ask: true,
+    onTap: positionSheet,
+    draft: {
+      active: () => limitMode,
+      side: () => { const buy = limitOk('buy'); return buy === limitOk('sell') ? '' : buy ? 'buy' : 'sell'; }, // the only limit order this price allows
+      type: () => 'limit',
+      volume: () => $('#chartVol').value.trim(),
+      ok: () => true,
+      changed: (txt) => { $('#ctPrice').value = txt; updateTradeBar(); },
+      cancel: () => setCtMode('market'),
+    },
+  });
+
+  function openChart() {
+    setText($('#chartSymbol'), S.chart.sym || '—');
+    setCtMode(limitMode ? 'limit' : 'market');
+    fitVolume();
+    chart.open();
   }
-
-
-  async function loadChart() {
-    const { sym, tf } = S.chart;
-    if (!sym) return;
-    if (S.chart.loadedFor && !S.chart.loadedFor.startsWith(sym)) clearLimitPrice();
-    S.chart.loadedFor = sym + tf;
-    S.chart.noMore = false;
-    const c = await cond(sym);
-    if (c) {
-      const d = c.point_digits;
-      S.chart.series.applyOptions({ priceFormat: { type: 'price', precision: d, minMove: 10 ** -d } });
-      const vs = Number(c.volume_min);
-      if (vs && Number($('#chartVol').value) < vs) $('#chartVol').value = c.volume_min;
-    }
-    try {
-      const r = await api('GET', `/api/candles?instrument=${encodeURIComponent(sym)}&timeframe=${tf}&count=500`);
-      if (S.chart.loadedFor !== sym + tf) return;
-      S.chart.bars = dedupe((r.candles || []).map(toBar));
-      S.chart.series.setData(S.chart.bars);
-      S.chart.api.timeScale().scrollToRealTime();
-      showOhlc(S.chart.bars[S.chart.bars.length - 1]);
-      drawPositionLines();
-    } catch (e) {
-      toast(`Không tải được nến: ${e.message}`, 'err');
-    }
+  function pickChartSymbol(sym) {
+    chart.setSymbol(sym);
+    setText($('#chartSymbol'), sym);
+    fitVolume();
+    updateTradeBar();
   }
+  $('#chartSymbol').addEventListener('click', () => symbolPicker(pickChartSymbol));
+  $('#chartBuy').addEventListener('click', () => quickTrade('buy'));
+  $('#chartSell').addEventListener('click', () => quickTrade('sell'));
+  $('#chartVol').addEventListener('input', chart.refresh); // shown on the draft's tag
 
-
-  async function loadOlder() {
-    const ch = S.chart;
-    if (ch.loadingOlder || ch.noMore || !ch.bars.length) return;
-    ch.loadingOlder = true;
-    const key = ch.sym + ch.tf;
-    try {
-      const to = new Date((ch.bars[0].time - TZ) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      const r = await api('GET', `/api/candles?instrument=${encodeURIComponent(ch.sym)}&timeframe=${ch.tf}&count=500&to=${encodeURIComponent(to)}`);
-      if (key !== ch.sym + ch.tf) return;
-      const older = (r.candles || []).map(toBar).filter((b) => b.time < ch.bars[0].time);
-      if (!older.length) { ch.noMore = true; return; }
-      ch.bars = dedupe([...older, ...ch.bars]);
-      ch.series.setData(ch.bars);
-    } catch { ch.noMore = true; } finally { ch.loadingOlder = false; }
-  }
-
-  function chartTick(t) {
-    const ch = S.chart;
-    if (!ch.series || !ch.bars.length || ch.loadedFor !== ch.sym + ch.tf) return;
-    const sec = TF_SEC[ch.tf];
-    const ts = Math.floor(Date.parse(t.timestamp) / 1000) + TZ;
-    const last = ch.bars[ch.bars.length - 1];
-    const px = t.bid;
-    let bar;
-    if (sec < 86400 && ts >= last.time + sec) {
-      bar = { time: ts - (ts % sec), open: px, high: px, low: px, close: px };
-      ch.bars.push(bar);
-    } else {
-      bar = last;
-      bar.close = px; bar.high = Math.max(bar.high, px); bar.low = Math.min(bar.low, px);
-    }
-    ch.series.update({ ...bar });
-    updateCountdown();
-  }
-
-  /* ---- candle close countdown ---- */
-
-
-  function updateCountdown() {
-    const el = $('#countdown'), ch = S.chart;
-    if (S.view !== 'chart' || !ch.series || !ch.bars.length) { el.classList.add('hidden'); return; }
-    const last = ch.bars[ch.bars.length - 1];
-    const y = ch.series.priceToCoordinate(last.close);
-    const box = $('#chart');
-    const psw = ch.api.priceScale('right').width();
-    if (y === null || y < 0 || y > box.clientHeight - 40 || !psw) { el.classList.add('hidden'); return; }
-    el.textContent = fmtDur(coreNextClose(S.chart.tf, ch.bars) - Date.now());
-    el.style.left = `${box.clientWidth - psw}px`;
-    el.style.width = `${psw}px`;
-    el.style.textAlign = 'center';
-    el.style.top = `${y + 9}px`;
-    el.classList.remove('hidden');
+  /** Never below the smallest volume of the symbol. */
+  function fitVolume() {
+    const c = S.conds.get(S.chart.sym), vol = $('#chartVol');
+    if (c && Number(vol.value) < Number(c.volume_min)) vol.value = c.volume_min;
   }
 
   /* ---- chart trade bar: show/hide, market/limit ---- */
@@ -295,379 +199,105 @@
     $('#chartTrade').classList.toggle('hidden', !show);
     $('#tradeToggle').classList.toggle('on', show);
   }
+  $('#tradeToggle').addEventListener('click', () => { LS.set('showTrade', !LS.get('showTrade', true)); applyTradeToggle(); });
+  applyTradeToggle();
+
+  $('#ctMode').addEventListener('click', (e) => { const { m } = e.target.dataset; if (m) setCtMode(m); });
+  $('#ctPriceBox').addEventListener('click', (e) => {
+    const d = Number(e.target.dataset.d);
+    const base = d && (chart.draftPrice() ?? (S.ticks.get(S.chart.sym) || {}).bid);
+    if (base) chart.setDraft(base + d * 10 ** (1 - digits(S.chart.sym)));
+  });
+  $('#ctPrice').addEventListener('change', (e) => { const v = Number(e.target.value); if (v > 0) chart.setDraft(v); });
 
   function setCtMode(m) {
-    S.ct.mode = m === 'limit' ? 'limit' : 'market';
-    LS.set('ctMode', S.ct.mode);
-    const lim = S.ct.mode === 'limit';
-    $$('#ctMode button').forEach((b) => b.classList.toggle('on', b.dataset.m === S.ct.mode));
-    $('#ctPriceBox').classList.toggle('hidden', !lim);
-    $('#ctSellLbl').textContent = lim ? 'SELL LIMIT' : 'SELL';
-    $('#ctBuyLbl').textContent = lim ? 'BUY LIMIT' : 'BUY';
-    if (!lim) clearLimitPrice();
-    else if (S.ct.price === null) { const t = S.ticks.get(S.chart.sym); if (t) setLimitPrice(t.bid); }
-    updateChartTradeBar();
-  }
-
-  function setLimitPrice(px) {
-    const d = digits(S.chart.sym);
-    S.ct.price = Number(Number(px).toFixed(d));
-    $('#ctPrice').value = S.ct.price.toFixed(d);
-    const ser = S.chart.series;
-    if (ser) {
-      if (S.ct.line) ser.removePriceLine(S.ct.line);
-      // hidden along with the other order lines when the "Lệnh" toggle is off
-      S.ct.line = !LS.get('showLines', true) ? null : ser.createPriceLine({ price: S.ct.price, color: PREVIEW_C, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '', axisLabelTextColor: PREVIEW_INK });
-    }
-    previewTag();
-    updateChartTradeBar();
-  }
-
-  function clearLimitPrice() {
-    S.ct.price = null;
-    $('#ctPrice').value = '';
-    if (S.ct.line && S.chart.series) S.chart.series.removePriceLine(S.ct.line);
-    S.ct.line = null;
-    previewTag();
-  }
-
-  // Tag for the limit preview line, same format as the order tags: [lot | Mua/Bán Giới hạn | ×].
-  const PREVIEW_C = '#f5c542', PREVIEW_INK = '#131722';
-  function chartTags() {
-    if (!S.chart.tags && S.chart.series) S.chart.tags = tagLayer($('#chart').parentElement, S.chart);
-    return S.chart.tags;
-  }
-  function previewTag() {
-    const tags = chartTags();
-    if (!tags) return;
-    if (S.ct.price === null || !S.ct.line) return tags.set([], 'preview');
-    // which limit this price makes: below ask = buy limit, above bid = sell limit
-    const side = () => { const v = limitValidity(); return v.buy && !v.sell ? 'buy' : v.sell && !v.buy ? 'sell' : ''; };
-    tags.set([{
-      color: PREVIEW_C, ink: PREVIEW_INK, fill: true,
-      price: () => (M.drag && M.drag.hit.kind === 'preview' && M.drag.moved ? M.drag.price : S.ct.price),
-      vol: () => `${side() === 'sell' ? '-' : ''}${$('#chartVol').value.trim()}`,
-      onDown: (e) => startDrag({ line: S.ct.line, kind: 'preview', price: S.ct.price }, e),
-      text: () => (side() ? pendLabel({ direction: side(), order_type: 'limit' }) : 'Giới hạn'),
-      onClose: () => setCtMode('market'),
-    }], 'preview');
-  }
-
-  // Buy limit must be below ask, sell limit above bid.
-  function limitValidity() {
-    const t = S.ticks.get(S.chart.sym), p = S.ct.price;
-    if (!t || p === null) return { buy: false, sell: false };
-    return { buy: p < t.ask, sell: p > t.bid };
-  }
-
-  function showOhlc(b) {
-    if (!b) { $('#chartOhlc').textContent = ''; return; }
-    const s = S.chart.sym;
-    $('#chartOhlc').innerHTML = `${esc(s)} · ${S.chart.tf} &nbsp; O <b>${fmtP(s, b.open)}</b> H <b>${fmtP(s, b.high)}</b> L <b>${fmtP(s, b.low)}</b> C <b>${fmtP(s, b.close)}</b>`;
-  }
-
-  function updateChartTradeBar() {
+    limitMode = m === 'limit';
+    LS.set('ctMode', m);
+    $$('#ctMode button').forEach((b) => b.classList.toggle('on', b.dataset.m === m));
+    $('#ctPriceBox').classList.toggle('hidden', !limitMode);
+    $('#ctSellLbl').textContent = limitMode ? 'SELL LIMIT' : 'SELL';
+    $('#ctBuyLbl').textContent = limitMode ? 'BUY LIMIT' : 'BUY';
     const t = S.ticks.get(S.chart.sym);
-    $('#chartBid').textContent = t ? fmtP(S.chart.sym, t.bid) : '—';
-    $('#chartAsk').textContent = t ? fmtP(S.chart.sym, t.ask) : '—';
-    if (S.ct.mode === 'limit') {
-      const v = limitValidity();
-      $('#chartBuy').disabled = !v.buy;
-      $('#chartSell').disabled = !v.sell;
-    } else {
-      $('#chartBuy').disabled = false;
-      $('#chartSell').disabled = false;
-    }
+    if (!limitMode) chart.clearDraft();
+    else if (chart.draftPrice() === null && t) chart.setDraft(t.bid);
+    updateTradeBar();
   }
 
-  /* ---- order lines on the chart: tags you drag (touch or mouse) to change SL/TP/prices ---- */
-  const SL_C = '#f5a623', TP_C = '#26a69a';
-  const M = { drag: null };
-  const isDragging = (l) => M.drag && M.drag.hit === l && M.drag.moved;
-
-  function drawPositionLines() {
-    const ch = S.chart;
-    if (!ch.series) return;
-    for (const l of ch.lines) ch.series.removePriceLine(l);
-    ch.lines = [];
-    chartTags();
-    const tags = [];
-    if (LS.get('showLines', true)) {
-      const money = (v) => (isNaN(v) ? '—' : `${v >= 0 ? '+' : ''}${fmtM(v)}`);
-      const sign = (v) => (isNaN(v) ? '' : v >= 0 ? 'up' : 'down');
-      const add = (kind, ref, price, color, tag) => {
-        if (price === undefined || price === null || price === '' || !(Number(price) > 0)) return;
-        const filled = kind === 'entry' || kind === 'pending';
-        const line = ch.series.createPriceLine({
-          price: Number(price), color, lineWidth: 1, lineStyle: 0, axisLabelVisible: true, title: '',
-          axisLabelColor: filled ? color : WTTheme.cssVar('--bg'), axisLabelTextColor: filled ? '#fff' : color,
-        });
-        ch.lines.push(line);
-        const l = { line, kind, ref, price: Number(price) };
-        const at = () => (kind !== 'entry' && isDragging(l) ? M.drag.price : l.price);
-        tags.push({ color, vol: ref.volume, price: at, ...tag(at, l), onDown: (e) => startDrag(l, e) });
-        if (kind === 'entry') {
-          // draft SL/TP tag that follows the finger while dragging a new SL/TP out of the position
-          for (const [k, c] of [['sl', SL_C], ['tp', TP_C]]) {
-            const dp = () => (isDragging(l) && (M.drag.force || entryDragKind(ref, M.drag.price)) === k ? M.drag.price : NaN);
-            tags.push({ color: c, vol: ref.volume, price: dp, text: () => money(pnlAt(ref, dp())) });
-          }
-        }
-      };
-      for (const p of S.positions.filter((x) => x.instrument === ch.sym)) {
-        const st = sltpOf(p);
-        add('entry', p, p.open_price, sideOf(p) === 'buy' ? '#2f8cff' : '#f0464b', (at, l) => ({
-          fill: true, vol: `${sideOf(p) === 'sell' ? '-' : ''}${p.volume}`,
-          text: () => money(posPnl(p)), cls: () => sign(posPnl(p)),
-          // drag these out of the position to set a missing TP / SL (a tap opens the SL/TP sheet)
-          ghosts: [
-            ...(Number(st.take_profit_price) > 0 ? [] : [{ label: 'TP', color: TP_C, onDown: (e) => startDrag(l, e, 'tp') }]),
-            ...(Number(st.stop_loss_price) > 0 ? [] : [{ label: 'SL', color: SL_C, onDown: (e) => startDrag(l, e, 'sl') }]),
-          ],
-          onClose: () => { if (confirm(`Đóng lệnh #${p.position_id} ${sideOf(p).toUpperCase()} ${p.volume} ${p.instrument}?`)) closePosition(p); },
-        }));
-        add('sl', p, st.stop_loss_price, SL_C, (at) => ({ text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, null, undefined) }));
-        add('tp', p, st.take_profit_price, TP_C, (at) => ({ text: () => money(pnlAt(p, at())), onClose: () => setPositionSlTp(p, undefined, null) }));
-      }
-      for (const o of pendingOrders().filter((x) => x.instrument === ch.sym)) {
-        add('pending', o, o.price, sideOf(o) === 'buy' ? '#2f8cff' : '#f0464b', () => ({
-          fill: true, vol: `${sideOf(o) === 'sell' ? '-' : ''}${o.volume}`,
-          text: () => pendLabel(o), onClose: () => { if (confirm(`Huỷ lệnh chờ #${o.order_id}?`)) cancelPending(o); },
-        }));
-      }
-    }
-    ch.tags.set(tags);
+  function updateTradeBar() {
+    const sym = S.chart.sym, t = S.ticks.get(sym) || {}, busy = isBusy('order');
+    setText($('#chartBid'), fmtP(sym, t.bid));
+    setText($('#chartAsk'), fmtP(sym, t.ask));
+    $('#chartBuy').disabled = busy || (limitMode && !limitOk('buy'));
+    $('#chartSell').disabled = busy || (limitMode && !limitOk('sell'));
   }
 
-  function startDrag(hit, e, force) {
-    e.preventDefault();
-    e.stopPropagation();
-    S.chart.api.applyOptions({ handleScroll: false, handleScale: false });
-    M.drag = { hit, price: hit.price, startY: e.clientY, moved: false, temp: null, force };
+  function quickTrade(side) {
+    const instrument = S.chart.sym, volume = $('#chartVol').value.trim();
+    if (!limitMode) return sendMarket({ instrument, side, volume });
+    if (!limitOk(side)) return toast(side === 'buy' ? 'Buy Limit phải đặt dưới giá Ask' : 'Sell Limit phải đặt trên giá Bid', 'err');
+    return sendPending({ type: 'limit', instrument, side, volume, price: fmtP(instrument, chart.draftPrice()) });
   }
-
-  window.addEventListener('pointermove', (e) => {
-    const d = M.drag;
-    if (!d) return;
-    if (Math.abs(e.clientY - d.startY) > 4) d.moved = true;
-    if (!d.moved) return;
-    const y = e.clientY - $('#chart').getBoundingClientRect().top;
-    const raw = S.chart.series.coordinateToPrice(y);
-    if (raw === null || raw <= 0) return;
-    const px = Number(raw.toFixed(digits(S.chart.sym)));
-    d.price = px;
-    if (d.hit.kind === 'entry') {
-      const c = (d.force || entryDragKind(d.hit.ref, px)) === 'sl' ? SL_C : TP_C;
-      if (!d.temp) d.temp = S.chart.series.createPriceLine({ price: px, color: c, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: '' });
-      d.temp.applyOptions({ price: px, color: c, axisLabelColor: WTTheme.cssVar('--bg'), axisLabelTextColor: c });
-    } else d.hit.line.applyOptions({ price: px });
-  });
-  window.addEventListener('pointerup', () => { if (M.drag) endDrag(true); });
-  window.addEventListener('pointercancel', () => { if (M.drag) endDrag(false); });
-
-  async function endDrag(commit) {
-    const d = M.drag;
-    M.drag = null;
-    S.chart.api.applyOptions({ handleScroll: true, handleScale: true });
-    if (d.temp) S.chart.series.removePriceLine(d.temp);
-    const { kind, ref } = d.hit;
-    if (!commit || !d.moved) {
-      drawPositionLines();
-      if (S.ct.price !== null) setLimitPrice(S.ct.price);
-      // a tap (no drag) on a position / SL / TP tag opens its SL/TP sheet
-      if (commit && (kind === 'entry' || kind === 'sl' || kind === 'tp')) {
-        // the browser fires a click right after the tap, where the sheet's backdrop now is: swallow it
-        const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
-        window.addEventListener('click', eat, { capture: true, once: true });
-        setTimeout(() => window.removeEventListener('click', eat, { capture: true }), 400);
-        positionSheet(ref);
-      }
-      return;
-    }
-    const px = fmtP(S.chart.sym, d.price);
-    if (kind === 'preview') return setLimitPrice(d.price);
-    if (kind === 'pending') {
-      try { const r = await api('PATCH', `/api/orders/${encodeURIComponent(ref.order_id)}`, { price: px }); toast(`Đã gửi sửa lệnh #${ref.order_id}`); watchOp(r); } catch (e) { toast(e.message, 'err'); drawPositionLines(); }
-      return;
-    }
-    const slKind = kind === 'entry' ? d.force || entryDragKind(ref, d.price) : kind;
-    if (!validSlTp(ref, slKind, d.price)) {
-      toast(`${slKind.toUpperCase()} không hợp lệ ở giá ${px} so với giá hiện tại`, 'err');
-      drawPositionLines();
-      return;
-    }
-    if (slKind === 'sl') await setPositionSlTp(ref, px, undefined);
-    else await setPositionSlTp(ref, undefined, px);
-  }
-
-  async function quickTrade(side) {
-    const vol = $('#chartVol').value.trim();
-    if (!(Number(vol) > 0)) return toast('Khối lượng không hợp lệ', 'err');
-    if (S.ct.mode !== 'limit') return sendMarket({ instrument: S.chart.sym, side, volume: vol });
-    const v = limitValidity();
-    if (!v[side]) return toast(side === 'buy' ? 'Buy Limit phải đặt dưới giá Ask' : 'Sell Limit phải đặt trên giá Bid', 'err');
-    const price = S.ct.price.toFixed(digits(S.chart.sym));
-    const btn = side === 'buy' ? $('#chartBuy') : $('#chartSell');
-    btn.disabled = true;
-    try {
-      const r = await api('POST', '/api/orders', { type: 'limit', instrument: S.chart.sym, side, volume: vol, price });
-      toast(`Đã gửi ${side.toUpperCase()} LIMIT ${vol} ${S.chart.sym} @ ${price}`);
-      watchOp(r);
-    } catch (e) { toast(e.message, 'err'); } finally { updateChartTradeBar(); }
-  }
-
-  /* ---- theme ---- */
-  const markTheme = () => $$('#themeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.t === WTTheme.mode()));
-  markTheme();
-  $('#themeSeg').addEventListener('click', (e) => { const t = e.target.dataset.t; if (t) { WTTheme.set(t); markTheme(); } });
-  window.addEventListener('wt-theme', () => {
-    if (!S.chart.api) return;
-    S.chart.api.applyOptions(WTTheme.chartOptions());
-    drawPositionLines();
-  });
-
-  /* ---- order-tag side ---- */
-  const markTagSide = () => $$('#tagSideSeg button').forEach((b) => b.classList.toggle('on', b.dataset.s === getTagSide()));
-  markTagSide();
-  $('#tagSideSeg').addEventListener('click', (e) => { const s = e.target.dataset.s; if (s) { setTagSide(s); markTagSide(); } });
 
   /* ---- bulk actions ---- */
-  $('#bulkBtn').addEventListener('click', () => bulkMenu());
+  $('#bulkBtn').addEventListener('click', bulkMenu);
   $('#newOrderBtn').addEventListener('click', () => orderSheet(S.chart.sym || S.watch[0]));
 
-
   function bulkMenu() {
-    const pos = S.positions;
-    const pend = S.orders.filter((o) => o.order_type !== 'sltp' && o.type !== 'sltp');
-    const known = pos.filter((p) => !isNaN(posPnl(p)));
-    const be = beCandidates(pos);
+    const symsOf = (list) => [...new Set(list.map((p) => p.instrument))].sort();
     const groups = [
-      ['BE hàng loạt (SL về giá vào – lệnh đang lãi)', [], [], be],
-      ...[...new Set(be.map((p) => p.instrument))].sort().map((sym) => [`BE tất cả ${sym}`, [], [], be.filter((p) => p.instrument === sym)]),
-      ['Đóng tất cả lệnh', pos, []],
-      ['Đóng các lệnh đang lãi', known.filter((p) => posPnl(p) > 0), []],
-      ['Đóng các lệnh đang lỗ', known.filter((p) => posPnl(p) < 0), []],
-      ['Đóng tất cả BUY', pos.filter((p) => sideOf(p) === 'buy'), []],
-      ['Đóng tất cả SELL', pos.filter((p) => sideOf(p) === 'sell'), []],
-      ...[...new Set(pos.map((p) => p.instrument))].sort().map((sym) => [`Đóng tất cả ${sym}`, pos.filter((p) => p.instrument === sym), []]),
-      ['Huỷ tất cả lệnh chờ', [], pend],
-      ['Đóng tất cả + huỷ lệnh chờ', pos, pend],
+      bulkGroup('be'), ...symsOf(beCandidates(S.positions)).map((sym) => bulkGroup('be', sym)),
+      bulkGroup('all'), bulkGroup('profit'), bulkGroup('loss'), bulkGroup('buy'), bulkGroup('sell'),
+      ...symsOf(S.positions).map((sym) => bulkGroup('sym', sym)),
+      bulkGroup('pending'), bulkGroup('everything'),
     ];
-    S.bulkGroups = groups;
-    openSheet(`<h3>Thao tác hàng loạt</h3><div class="menu">${groups.map(([t, p, o, b = []], i) => {
-      const n = p.length + o.length + b.length;
-      return `<button data-i="${i}" ${n ? '' : 'disabled style="opacity:.4"'}>${esc(t)}<span class="sub">${n}</span></button>`;
+    openSheet(`<h3>Thao tác hàng loạt</h3><div class="menu">${groups.map((g, i) => {
+      const n = bulkSize(g);
+      return `<button data-i="${i}" ${n ? '' : 'disabled style="opacity:.4"'}>${esc(g.title)}<span class="sub">${n}</span></button>`;
     }).join('')}</div>`, (el) => {
-      el.querySelector('.menu').addEventListener('click', (e) => {
+      $('.menu', el).addEventListener('click', (e) => {
         const b = e.target.closest('button[data-i]');
-        if (!b || b.disabled) return;
-        const [t, p, o, be = []] = S.bulkGroups[Number(b.dataset.i)];
-        if (be.length) confirmBe(t, be);
-        else confirmBulk(t, p, o);
+        if (b && !b.disabled) confirmBulk(groups[Number(b.dataset.i)]);
       });
     });
   }
 
-  function confirmBe(title, list) {
-    const rows = list.map((p) => {
-      const cur = sltpOf(p).stop_loss_price;
-      return `<div><span><span class="side ${sideOf(p)}">${sideOf(p)}</span> ${esc(p.volume)} ${esc(p.instrument)} #${esc(p.position_id)}</span><span>SL ${cur ? fmtP(p.instrument, cur) : '—'} → <b>${fmtP(p.instrument, p.open_price)}</b></span></div>`;
-    });
-    openSheet(`<h3>${esc(title)}</h3>
-      <p class="muted small">Đặt Stop Loss = giá vào lệnh cho ${list.length} lệnh. TP giữ nguyên.</p>
-      <div class="confirm-list">${rows.join('')}</div>
-      <button class="btn primary block" id="beGo">Xác nhận BE</button>`, (el) => {
-      el.querySelector('#beGo').addEventListener('click', async (e) => {
-        e.target.disabled = true;
-        e.target.textContent = 'Đang gửi…';
-        try {
-          const r = await api('POST', '/api/bulk', {
-            sl: list.map((p) => {
-              const st = sltpOf(p);
-              return { position_id: p.position_id, order_id: st.order && st.order.order_id, stop_loss_price: fmtP(p.instrument, p.open_price) };
-            }),
-          });
-          const ok = r.results.filter((x) => x.ok).length;
-          const bad = r.results.filter((x) => !x.ok);
-          toast(`BE: đã gửi ${ok}/${r.results.length} lệnh`, bad.length ? '' : 'ok');
-          bad.slice(0, 3).forEach((x) => toast(`#${x.id}: ${x.error}`, 'err'));
-          closeSheet();
-          setTimeout(refreshSnapshot, 2000);
-        } catch (err) {
-          toast(err.message, 'err');
-          e.target.disabled = false;
-          e.target.textContent = 'Xác nhận BE';
-        }
-      });
-    });
-  }
-
-  function confirmBulk(title, pos, orders) {
-    const total = pos.reduce((a, p) => a + (posPnl(p) || 0), 0);
-    const rows = [
-      ...pos.map((p) => { const v = posPnl(p); return `<div><span><span class="side ${sideOf(p)}">${sideOf(p)}</span> ${esc(p.volume)} ${esc(p.instrument)} #${esc(p.position_id)}</span><b class="${v >= 0 ? 'up' : 'down'}">${isNaN(v) ? '…' : fmtM(v)}</b></div>`; }),
-      ...orders.map((o) => `<div><span>Huỷ ${esc(o.order_type || o.type)} ${sideOf(o)} ${esc(o.volume)} ${esc(o.instrument)}</span><span>@ ${fmtP(o.instrument, o.price)}</span></div>`),
-    ];
-    openSheet(`<h3>${esc(title)}</h3>
-      <p class="muted small">${pos.length ? `${pos.length} lệnh mở · Lãi/lỗ ước tính <b class="${total >= 0 ? 'up' : 'down'}">${fmtM(total)} ${esc(S.currency)}</b>` : ''}${pos.length && orders.length ? ' · ' : ''}${orders.length ? `${orders.length} lệnh chờ` : ''}</p>
-      <div class="confirm-list">${rows.join('')}</div>
-      <button class="btn danger block" id="bulkGo">Xác nhận</button>`, (el) => {
-      el.querySelector('#bulkGo').addEventListener('click', async (e) => {
-        e.target.disabled = true;
-        e.target.textContent = 'Đang gửi…';
-        try {
-          const r = await api('POST', '/api/bulk', {
-            close: pos.map((p) => ({ id: p.position_id, instrument: p.instrument, direction: sideOf(p) })),
-            cancel: orders.map((o) => o.order_id),
-          });
-          const ok = r.results.filter((x) => x.ok).length;
-          const bad = r.results.filter((x) => !x.ok);
-          toast(`Đã gửi ${ok}/${r.results.length} yêu cầu`, bad.length ? '' : 'ok');
-          bad.slice(0, 3).forEach((x) => toast(`#${x.id}: ${x.error}`, 'err'));
-          closeSheet();
-          setTimeout(refreshSnapshot, 2000);
-        } catch (err) {
-          toast(err.message, 'err');
-          e.target.disabled = false;
-          e.target.textContent = 'Xác nhận';
-        }
+  function confirmBulk(g) {
+    const [id, cls, label] = g.be.length ? ['beGo', 'primary', 'Xác nhận BE'] : ['bulkGo', 'danger', 'Xác nhận'];
+    openSheet(`${bulkHtml(g)}<button class="btn ${cls} block" id="${id}">${label}</button>`, (el, close) => {
+      const btn = $(`#${id}`, el);
+      btn.addEventListener('click', async () => {
+        btn.textContent = 'Đang gửi…';
+        if (await hold(btn, () => bulkRun(g))) close();
+        else btn.textContent = label;
       });
     });
   }
 
   /* ---- trade ---- */
-
-
   function updateTopPnl() {
     const el = $('#topCenter');
-    if (S.view !== 'trade') { el.classList.add('hidden'); return; }
-    el.classList.remove('hidden');
+    if (S.view !== 'trade') { setClass(el, 'top-center hidden'); return; }
     const v = floatingPnl();
-    const cur = esc(S.currency);
-    if (v === null) { el.className = 'top-center'; el.innerHTML = cur; return; }
-    el.className = `top-center ${v >= 0 ? 'up' : 'down'}`;
-    el.innerHTML = `${fmtM(v)} ${cur}`;
+    setClass(el, v === null ? 'top-center' : `top-center ${v >= 0 ? 'up' : 'down'}`);
+    setText(el, v === null ? S.currency : `${fmtM(v)} ${S.currency}`);
   }
 
-  function renderTrade() {
-    const a = S.acct || {};
-    const bal = Number(a.balance), eq = Number(a.equity), mg = Number(a.used_margin);
-    const free = eq - mg, lvl = mg > 0 ? (eq / mg) * 100 : NaN;
-    const cur = esc(S.currency);
-    updateTopPnl();
-    $('#acctSummary').innerHTML = `
-      <span>Số dư</span><span>${fmtM(bal)}</span>
-      <span>Vốn (equity)</span><span>${fmtM(eq)}</span>
-      <span>Ký quỹ</span><span>${fmtM(mg)}</span>
-      <span>Ký quỹ tự do</span><span>${fmtM(free)}</span>
-      <span>Mức ký quỹ</span><span>${isNaN(lvl) ? '—' : lvl.toFixed(2) + '%'}</span>`;
+  let accountHtml = '';
+  function renderAccount() {
+    const html = accountRows().map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join('');
+    if (html !== accountHtml) $('#acctSummary').innerHTML = accountHtml = html;
+  }
 
-    // Rebuild the lists only when their structure changes; ticks just patch text (keeps taps working).
+  // The lists are rebuilt only when their structure changes; prices just patch text (keeps taps working).
+  let tradeKey = '';
+  const posRows = new Map(); // position id → cells that change with the price
+  function renderTrade() {
+    renderAccount();
+    updateTopPnl();
     const pend = pendingOrders();
     const key = JSON.stringify([
-      S.positions.map((p) => { const st = sltpOf(p); return [p.position_id, p.volume, p.open_price, st.stop_loss_price, st.take_profit_price, p.swap, p.commission, p.create_time]; }),
-      pend.map((o) => [o.order_id, o.volume, o.price, o.stop_loss_price, o.take_profit_price, o.order_type || o.type, o.create_time]),
-      [...S.conds.keys()],
+      S.positions.map((p) => { const st = sltpOf(p); return [p.position_id, sideOf(p), p.volume, p.open_price, st.stop_loss_price, st.take_profit_price, digits(p.instrument)]; }),
+      pend.map((o) => [o.order_id, o.volume, o.price, o.stop_loss_price, o.take_profit_price, o.order_type || o.type, digits(o.instrument)]),
     ]);
     if (key !== tradeKey) {
       tradeKey = key;
@@ -675,22 +305,15 @@
     }
     updateTradeLive();
   }
-  let tradeKey = null;
-  const openRows = new Set(); // expanded history rows ('d'+deal_id)
 
   function updateTradeLive() {
-    for (const li of $$('#positionList li[data-id]')) {
-      const p = S.positions.find((x) => String(x.position_id) === li.dataset.id);
+    for (const [id, r] of posRows) {
+      const p = posById(id);
       if (!p) continue;
-      const t = S.ticks.get(p.instrument);
-      const cur = li.querySelector('[data-f=cur]');
-      const curTxt = fmtP(p.instrument, t ? (sideOf(p) === 'buy' ? t.bid : t.ask) : undefined);
-      if (cur.textContent !== curTxt) cur.textContent = curTxt;
-      const pnl = posPnl(p), cell = li.querySelector('[data-f=pnl]');
-      const txt = isNaN(pnl) ? '…' : fmtM(pnl);
-      if (cell.textContent !== txt) cell.textContent = txt;
-      const cls = `pnl ${pnl >= 0 ? 'up' : 'down'}`;
-      if (cell.className !== cls) cell.className = cls;
+      const pnl = posPnl(p);
+      setText(r.cur, fmtP(p.instrument, closePx(p)));
+      setText(r.pnl, isNaN(pnl) ? '…' : fmtM(pnl));
+      setClass(r.pnl, isNaN(pnl) ? 'pnl' : `pnl ${pnl >= 0 ? 'up' : 'down'}`);
     }
   }
 
@@ -701,143 +324,123 @@
   }
 
   function buildTradeLists(pend) {
-    const pl = $('#positionList');
-    pl.innerHTML = S.positions.length ? S.positions.map((p) => {
-      const st = sltpOf(p);
-      const side = esc(sideOf(p));
-      return `<li class="pos" data-id="${esc(p.position_id)}">
-        <div class="title">${esc(p.instrument)} <span class="side ${side}">${side} ${esc(p.volume)}</span></div>
+    $('#positionList').innerHTML = S.positions.map((p) => `<li class="pos" data-id="${esc(p.position_id)}">
+        <div class="title">${esc(p.instrument)} <span class="side ${sideOf(p)}">${sideOf(p)} ${esc(p.volume)}</span></div>
         <div class="pnl" data-f="pnl">…</div>
         <div class="meta">${fmtP(p.instrument, p.open_price)} → <span data-f="cur">—</span></div>
-        <div class="meta right">${sltpTxt(p.instrument, st)}</div>
-      </li>`;
-    }).join('') : '<li class="empty">Không có lệnh mở</li>';
+        <div class="meta right">${sltpTxt(p.instrument, sltpOf(p))}</div>
+      </li>`).join('') || '<li class="empty">Không có lệnh mở</li>';
+    posRows.clear();
+    for (const li of $$('#positionList li[data-id]')) posRows.set(li.dataset.id, { cur: $('[data-f=cur]', li), pnl: $('[data-f=pnl]', li) });
 
-    const ol = $('#orderList');
-    ol.innerHTML = pend.length ? pend.map((o) => `<li class="pos" data-oid="${esc(o.order_id)}">
-        <div class="title">${esc(o.instrument)} <span class="side ${esc(sideOf(o))}">${esc(sideOf(o))} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></div>
+    $('#orderList').innerHTML = pend.map((o) => `<li class="pos" data-oid="${esc(o.order_id)}">
+        <div class="title">${esc(o.instrument)} <span class="side ${sideOf(o)}">${sideOf(o)} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></div>
         <div class="pnl">${fmtP(o.instrument, o.price)}</div>
         <div class="meta">${fmtT(o.create_time)}</div>
         <div class="meta right">${sltpTxt(o.instrument, o)}</div>
-      </li>`).join('') : '<li class="empty">Không có lệnh chờ</li>';
+      </li>`).join('') || '<li class="empty">Không có lệnh chờ</li>';
   }
 
   // Trade-tab rows open the edit/close sheet on tap; history rows toggle their detail panel.
-  function toggleRow(li, key) {
-    const on = li.classList.toggle('open');
-    if (on) openRows.add(key); else openRows.delete(key);
-  }
   $('#positionList').addEventListener('click', (e) => {
     const li = e.target.closest('li[data-id]');
-    if (li) positionSheet(S.positions.find((p) => String(p.position_id) === li.dataset.id));
+    if (li) positionSheet(posById(li.dataset.id));
   });
   $('#orderList').addEventListener('click', (e) => {
     const li = e.target.closest('li[data-oid]');
-    if (li) pendingSheet(S.orders.find((o) => String(o.order_id) === li.dataset.oid));
-  });
-
-  $('#dealList').addEventListener('click', (e) => {
-    const li = e.target.closest('li[data-did]');
-    if (li) toggleRow(li, 'd' + li.dataset.did);
+    if (li) pendingSheet(orderById(li.dataset.oid));
   });
 
   /* ---- history ---- */
-  $('#histRange').addEventListener('click', (e) => {
-    const d = e.target.dataset.d;
-    if (!d) return;
-    $$('#histRange button').forEach((b) => b.classList.toggle('on', b === e.target));
-    S.hist.days = Number(d);
-    loadHistory(true);
+  const openDeals = new Set(); // expanded history rows (deal ids)
+  let histShown = 0; // days that the list on screen covers
+  $('#histRange').addEventListener('click', (e) => { if (e.target.dataset.d) showHistory(Number(e.target.dataset.d)); });
+  $('#dealList').addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-did]');
+    if (!li) return;
+    if (li.classList.toggle('open')) openDeals.add(li.dataset.did);
+    else openDeals.delete(li.dataset.did);
   });
-  $('#histMore').addEventListener('click', () => loadHistory(false));
 
-  async function loadHistory(reset) {
-    const h = S.hist;
-    if (reset) { h.items = []; h.cursor = null; $('#dealList').innerHTML = '<li class="empty">Đang tải…</li>'; }
+  async function showHistory(days) {
+    $$('#histRange button').forEach((b) => b.classList.toggle('on', Number(b.dataset.d) === days));
+    if (histShown !== days) $('#dealList').innerHTML = '<li class="empty">Đang tải…</li>';
     try {
-      let url;
-      if (h.cursor) url = `/api/history/deals?cursor=${encodeURIComponent(h.cursor)}&limit=200`;
-      else {
-        const now = new Date();
-        const from = h.days === 1 ? new Date(now.getFullYear(), now.getMonth(), now.getDate()) : new Date(now - h.days * 86400e3);
-        const iso = (d) => d.toISOString().replace(/\.\d{3}Z$/, 'Z');
-        url = `/api/history/deals?from=${encodeURIComponent(iso(from))}&to=${encodeURIComponent(iso(new Date(now.getTime() + 60e3)))}&limit=200`;
-      }
-      const r = await api('GET', url);
-      h.items.push(...(r.items || []));
-      h.cursor = r.has_more ? r.next_cursor : null;
-      if (reset) h.truncated = Boolean(r.truncated);
+      if (!(await loadHistory(days))) return;
+      histShown = days;
       renderHistory();
     } catch (e) {
+      histShown = 0;
       $('#dealList').innerHTML = `<li class="empty">${esc(e.message)}</li>`;
     }
   }
 
   function renderHistory() {
-    const deals = S.hist.items.map((x) => x.deal || x).slice().reverse();
-    let profit = 0, deposit = 0, n = 0;
-    for (const d of deals) {
-      const a = Number(d.profit && d.profit.amount) || 0;
-      if (d.type === 'balance') deposit += a;
-      else if (d.type === 'close') { profit += a; n++; }
-      else if (d.type && d.type !== 'open') profit += a;
-    }
-    $('#histSummary').innerHTML = `<span>Lợi nhuận (${n} lệnh đóng)</span><span class="${profit >= 0 ? 'up' : 'down'}">${fmtM(profit)} ${esc(S.currency)}</span><span>Nạp/rút</span><span>${fmtM(deposit)}</span>${S.hist.truncated ? '<span class="muted" style="grid-column:1/-1">Chỉ lấy được lịch sử trong giới hạn Exness cho phép</span>' : ''}`;
-    $('#dealList').innerHTML = deals.length ? deals.map((d) => {
+    const { deals, truncated } = S.hist;
+    const { profit, deposit, closed } = dealTotals(deals);
+    $('#histSummary').innerHTML = `<span>Lợi nhuận (${closed} lệnh đóng)</span><span class="${profit >= 0 ? 'up' : 'down'}">${fmtM(profit)} ${esc(S.currency)}</span><span>Nạp/rút</span><span>${fmtM(deposit)}</span>${truncated ? '<span class="muted" style="grid-column:1/-1">Chỉ lấy được lịch sử trong giới hạn Exness cho phép</span>' : ''}`;
+    $('#dealList').innerHTML = deals.map((d) => {
       const a = d.profit && d.profit.amount;
-      const open = openRows.has('d' + d.deal_id) ? ' open' : '';
+      const open = openDeals.has(String(d.deal_id)) ? ' open' : '';
+      const row = (title, pnl, left, more) => `<li class="pos${open}" data-did="${esc(d.deal_id)}">
+        <div class="title">${title}</div>
+        <div class="pnl ${Number(a) >= 0 ? 'up' : 'down'}">${pnl}</div>
+        <div class="meta">${left}</div>
+        <div class="meta right">${fmtT(d.create_time)}</div>
+        <div class="more">${more}<span>Deal</span><span>#${esc(d.deal_id)}</span></div></li>`;
+      const price = d.price ? fmtP(d.instrument, d.price) : '';
       if (d.type === 'close') {
         // closed position: show the position's side and "open price → close price"
-        const o = openInfoFor(d, deals);
-        const side = o && o.side ? o.side : sideOf(d) === 'buy' ? 'sell' : 'buy';
-        return `<li class="pos${open}" data-did="${esc(d.deal_id)}">
-        <div class="title">${esc(d.instrument)} <span class="side ${side}">${side} ${esc(d.volume ?? '')}</span></div>
-        <div class="pnl ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined ? fmtM(a) : ''}</div>
-        <div class="meta">${o ? fmtP(d.instrument, o.price) : '—'} → ${d.price ? fmtP(d.instrument, d.price) : '—'}</div>
-        <div class="meta right">${fmtT(d.create_time)}</div>
-        <div class="more">
-          <span>Mở lúc</span><span>${o && o.time ? fmtT(o.time) : '—'}</span>
-          <span>Đóng lúc</span><span>${fmtT(d.create_time)}</span>
-          <span>Vị thế</span><span>#${esc(d.position_id || '')}</span>
-          <span>Deal</span><span>#${esc(d.deal_id)}</span>
-        </div></li>`;
+        const o = openInfoFor(d);
+        const side = (o && o.side) || (sideOf(d) === 'buy' ? 'sell' : 'buy');
+        return row(`${esc(d.instrument)} <span class="side ${esc(side)}">${esc(side)} ${esc(d.volume)}</span>`,
+          a !== undefined ? fmtM(a) : '',
+          `${o ? fmtP(d.instrument, o.price) : '—'} → ${price || '—'}`,
+          `<span>Mở lúc</span><span>${o && o.time ? fmtT(o.time) : '—'}</span><span>Đóng lúc</span><span>${fmtT(d.create_time)}</span><span>Vị thế</span><span>#${esc(d.position_id)}</span>`);
       }
-      return `<li class="pos${open}" data-did="${esc(d.deal_id)}">
-        <div class="title">${esc(d.instrument || d.type)} <span class="side ${sideOf(d)}">${esc(d.type)} ${sideOf(d)} ${esc(d.volume ?? '')}</span></div>
-        <div class="pnl ${Number(a) >= 0 ? 'up' : 'down'}">${a !== undefined && d.type !== 'open' ? fmtM(a) : ''}</div>
-        <div class="meta">${d.price ? '@ ' + fmtP(d.instrument, d.price) : ''}</div>
-        <div class="meta right">${fmtT(d.create_time)}</div>
-        <div class="more">
-          ${d.position_id ? `<span>Vị thế</span><span>#${esc(d.position_id)}</span>` : ''}
-          <span>Deal</span><span>#${esc(d.deal_id)}</span>
-        </div></li>`;
-    }).join('') : '<li class="empty">Không có giao dịch</li>';
-    $('#histMore').classList.toggle('hidden', !S.hist.cursor);
+      return row(`${esc(d.instrument || d.type)} <span class="side ${sideOf(d)}">${esc(d.type)} ${sideOf(d)} ${esc(d.volume)}</span>`,
+        a !== undefined && d.type !== 'open' ? fmtM(a) : '',
+        price && `@ ${price}`,
+        d.position_id ? `<span>Vị thế</span><span>#${esc(d.position_id)}</span>` : '');
+    }).join('') || '<li class="empty">Không có giao dịch</li>';
   }
 
   /* ---- settings ---- */
   function renderSettings() {
     if (!S.me) return;
-    const a = S.me.account, st = a.settings || {};
+    const a = S.me.account, st = a.settings || {}, up = S.upstream || { ticks: '—', events: '—' };
     const rows = [
       ['Account ID', a.account_id], ['Tên', a.account_name], ['Loại', a.account_type], ['Demo', a.is_demo ? 'Có' : 'Không'],
-      ['Tiền tệ', st.currency], ['Đòn bẩy', st.leverage ? (Number(st.leverage) >= 1e6 ? 'Không giới hạn' : '1:' + st.leverage) : ''], ['Trạng thái', st.account_status], ['Giao dịch', st.trade_mode],
+      ['Tiền tệ', st.currency], ['Đòn bẩy', leverageText(st.leverage)], ['Trạng thái', st.account_status], ['Giao dịch', st.trade_mode],
       ['Khớp lệnh', st.execution_mode], ['Margin call', st.margin_call_level], ['Stop out', st.stopout_level],
-      ['Access point', S.me.accessPoint], ['Ticks stream', S.upstream ? S.upstream.ticks : '—'], ['Events stream', S.upstream ? S.upstream.events : '—'],
+      ['Access point', S.me.accessPoint], ['Ticks stream', up.ticks], ['Events stream', up.events],
     ];
     $('#acctInfo').innerHTML = rows.filter((r) => r[1] !== undefined && r[1] !== '').map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join('');
   }
-  $('#logoutBtn').addEventListener('click', logout);
+  $('#logoutBtn').addEventListener('click', () => logout());
+  $('#logoutAllBtn').addEventListener('click', () => { if (confirm('Đăng xuất mọi thiết bị, kể cả máy này?')) logout(true); });
+
+  const markTheme = () => $$('#themeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.t === WTTheme.mode()));
+  markTheme();
+  $('#themeSeg').addEventListener('click', (e) => { const { t } = e.target.dataset; if (t) { WTTheme.set(t); markTheme(); } });
+
+  const markTagSide = () => $$('#tagSideSeg button').forEach((b) => b.classList.toggle('on', b.dataset.s === chart.tagSide()));
+  markTagSide();
+  $('#tagSideSeg').addEventListener('click', (e) => { const { s } = e.target.dataset; if (s) { chart.setTagSide(s); markTagSide(); } });
 
   /* ------------------------------------------------------------ sheets */
   let sheetUpdater = null;
+  /** @param init gets the content, and a function that closes this sheet but not one opened after it */
   function openSheet(html, init) {
     sheetUpdater = null;
-    const el = $('#sheet');
+    // a new element every time: what init() listens to must not outlive this sheet
+    const el = document.createElement('div');
     el.innerHTML = `<div class="grab"></div>${html}`;
-    el.classList.remove('hidden');
+    $('#sheet').replaceChildren(el);
+    $('#sheet').classList.remove('hidden');
+    $('#sheet').scrollTop = 0;
     $('#sheetBackdrop').classList.remove('hidden');
-    if (init) init(el);
+    if (init) init(el, () => { if (el.isConnected) closeSheet(); });
   }
   function closeSheet() {
     sheetUpdater = null;
@@ -845,33 +448,34 @@
     $('#sheetBackdrop').classList.add('hidden');
   }
   $('#sheetBackdrop').addEventListener('click', closeSheet);
-  function updateSheetPrices() { if (sheetUpdater) sheetUpdater(); }
 
   function stepper(name, value, step) {
     return `<div class="stepper"><button type="button" data-step="-1" data-for="${name}">−</button>
-      <input name="${name}" value="${esc(value)}" inputmode="decimal" data-stepv="${step}"><button type="button" data-step="1" data-for="${name}">＋</button></div>`;
+      <input name="${name}" value="${esc(value)}" inputmode="decimal" data-stepv="${esc(step)}"><button type="button" data-step="1" data-for="${name}">＋</button></div>`;
   }
-  function bindSteppers(el, defaults) {
+  /** @param first what an empty field starts from: { fieldName: () => number } */
+  function bindSteppers(el, first = {}) {
     el.addEventListener('click', (e) => {
       const b = e.target.closest('[data-step]');
       if (!b) return;
-      const inp = el.querySelector(`[name=${b.dataset.for}]`);
-      const step = Number(inp.dataset.stepv) || 0.01;
-      const dec = Math.max(0, (String(inp.dataset.stepv).split('.')[1] || '').length);
-      let v = Number(inp.value);
-      if (!inp.value && defaults && defaults[b.dataset.for]) v = defaults[b.dataset.for]();
-      v = Math.max(0, (isNaN(v) ? 0 : v) + step * Number(b.dataset.step));
-      inp.value = v.toFixed(dec);
+      const inp = $(`[name=${b.dataset.for}]`, el);
+      const from = !inp.value && first[b.dataset.for] ? first[b.dataset.for]() : Number(inp.value);
+      const v = (isNaN(from) ? 0 : from) + (Number(inp.dataset.stepv) || 0.01) * Number(b.dataset.step);
+      inp.value = Math.max(0, v).toFixed(decimals(inp.dataset.stepv));
     });
   }
+  const valueOf = (el, name) => $(`[name=${name}]`, el).value.trim();
+  const pointOf = (sym) => (10 ** -digits(sym)).toFixed(digits(sym));
+
+  /** Both order buttons of an open sheet wait for the answer too. */
+  function lockSheet() { $$('#mktBtns .btn, #pendBtn').forEach((b) => { b.disabled = isBusy('order'); }); }
 
   async function orderSheet(sym) {
     if (!sym) return;
-    const c = await cond(sym);
-    const d = digits(sym);
-    const pstep = (10 ** -d).toFixed(d);
-    const vmin = (c && c.volume_min) || '0.01', vstep = (c && c.volume_step) || '0.01';
-    const pt = (n) => { const t = S.ticks.get(sym); return t ? Number(((t.bid + t.ask) / 2).toFixed(d)) : 0; };
+    const c = (await cond(sym)) || {};
+    const d = digits(sym), step = pointOf(sym);
+    const vmin = c.volume_min || '0.01';
+    const mid = () => { const t = S.ticks.get(sym); return t ? Number(((t.bid + t.ask) / 2).toFixed(d)) : 0; };
     openSheet(`
       <h3><span id="osSym">${esc(sym)}</span><button class="chip" id="osChange">Đổi</button></h3>
       <form id="orderForm">
@@ -881,64 +485,52 @@
             <option value="buy-limit">Buy Limit</option><option value="sell-limit">Sell Limit</option>
             <option value="buy-stop">Buy Stop</option><option value="sell-stop">Sell Stop</option>
           </select></label></div>
-        <div class="row"><label>Khối lượng (lot) ${stepper('volume', LS.get('lastVol', vmin), vstep)}</label></div>
-        <div class="row hidden" id="priceRow"><label>Giá đặt ${stepper('price', '', pstep)}</label></div>
-        <div class="row"><label>Stop Loss ${stepper('sl', '', pstep)}</label><label>Take Profit ${stepper('tp', '', pstep)}</label></div>
+        <div class="row"><label>Khối lượng (lot) ${stepper('volume', LS.get('lastVol', vmin), c.volume_step || '0.01')}</label></div>
+        <div class="row hidden" id="priceRow"><label>Giá đặt ${stepper('price', '', step)}</label></div>
+        <div class="row"><label>Stop Loss ${stepper('sl', '', step)}</label><label>Take Profit ${stepper('tp', '', step)}</label></div>
         <div class="bigbtns" id="mktBtns">
           <button type="button" class="btn sell" data-side="sell">SELL<b id="osBid">—</b></button>
           <button type="button" class="btn buy" data-side="buy">BUY<b id="osAsk">—</b></button>
         </div>
         <button type="button" class="btn primary block hidden" id="pendBtn">Đặt lệnh chờ</button>
-        <p class="muted tiny">${c ? `Min ${esc(c.volume_min)} · Step ${esc(c.volume_step)} · Max ${esc(c.volume_max)} · Hợp đồng ${esc(c.contract_size)}` : ''}</p>
-      </form>`, (el) => {
-      const f = el.querySelector('#orderForm');
-      bindSteppers(f, { price: pt, sl: pt, tp: pt });
-      el.querySelector('#osChange').addEventListener('click', () => symbolPicker((s) => orderSheet(s)));
+        <p class="muted tiny">${c.volume_min ? `Min ${esc(c.volume_min)} · Step ${esc(c.volume_step)} · Max ${esc(c.volume_max)} · Hợp đồng ${esc(c.contract_size)}` : ''}</p>
+      </form>`, (el, close) => {
+      const f = $('#orderForm', el);
+      bindSteppers(f, { price: mid, sl: mid, tp: mid });
+      $('#osChange', el).addEventListener('click', () => symbolPicker(orderSheet));
       f.kind.addEventListener('change', () => {
-        const m = f.kind.value === 'market';
-        el.querySelector('#priceRow').classList.toggle('hidden', m);
-        el.querySelector('#mktBtns').classList.toggle('hidden', !m);
-        el.querySelector('#pendBtn').classList.toggle('hidden', m);
-        if (!m && !f.price.value) f.price.value = pt().toFixed(d);
+        const market = f.kind.value === 'market';
+        $('#priceRow', el).classList.toggle('hidden', market);
+        $('#mktBtns', el).classList.toggle('hidden', !market);
+        $('#pendBtn', el).classList.toggle('hidden', market);
+        if (!market && !f.price.value) f.price.value = mid().toFixed(d);
       });
       sheetUpdater = () => {
-        const t = S.ticks.get(sym);
-        if (!t) return;
-        el.querySelector('#osBid').textContent = fmtP(sym, t.bid);
-        el.querySelector('#osAsk').textContent = fmtP(sym, t.ask);
+        const t = S.ticks.get(sym) || {};
+        setText($('#osBid', el), fmtP(sym, t.bid));
+        setText($('#osAsk', el), fmtP(sym, t.ask));
       };
       sheetUpdater();
-      const common = () => ({ instrument: sym, volume: f.volume.value.trim(), stop_loss_price: f.sl.value.trim(), take_profit_price: f.tp.value.trim() });
-      el.querySelector('#mktBtns').addEventListener('click', async (e) => {
+      lockSheet();
+      const common = () => ({ instrument: sym, volume: valueOf(f, 'volume'), stop_loss_price: valueOf(f, 'sl'), take_profit_price: valueOf(f, 'tp') });
+      $('#mktBtns', el).addEventListener('click', async (e) => {
         const b = e.target.closest('[data-side]');
         if (!b) return;
-        LS.set('lastVol', f.volume.value.trim());
-        b.disabled = true;
-        const ok = await sendMarket({ ...common(), side: b.dataset.side });
-        b.disabled = false;
-        if (ok) closeSheet();
+        LS.set('lastVol', valueOf(f, 'volume'));
+        if (await sendMarket({ ...common(), side: b.dataset.side })) close();
       });
-      el.querySelector('#pendBtn').addEventListener('click', async (e) => {
+      $('#pendBtn', el).addEventListener('click', async () => {
         const [side, type] = f.kind.value.split('-');
-        if (!(Number(f.price.value) > 0)) return toast('Nhập giá đặt', 'err');
-        e.target.disabled = true;
-        try {
-          const r = await api('POST', '/api/orders', { ...common(), side, type, price: f.price.value.trim() });
-          toast(`Đã gửi lệnh chờ (op ${r.operation_id || '?'})`);
-          watchOp(r);
-          closeSheet();
-        } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+        if (await sendPending({ ...common(), side, type, price: valueOf(f, 'price') })) close();
       });
     });
   }
 
-
-
   function positionSheet(p) {
     if (!p) return;
-    const sym = p.instrument, d = digits(sym), st = sltpOf(p);
-    const c = S.conds.get(sym);
-    const pstep = (10 ** -d).toFixed(d);
+    const sym = p.instrument, st = sltpOf(p), step = pointOf(sym);
+    const c = S.conds.get(sym) || {};
+    const lvl = (v) => (v ? fmtP(sym, v) : '');
     openSheet(`
       <h3>${esc(sym)} <span class="side ${sideOf(p)} small">${sideOf(p)} ${esc(p.volume)} @ ${fmtP(sym, p.open_price)}</span></h3>
       <div class="sheet-info">
@@ -948,84 +540,54 @@
         <span>Swap</span><span>${esc(p.swap ?? 0)}</span>
         <span>Phí</span><span>${esc(p.commission ?? 0)}</span>
       </div>
-      <div class="row"><label>Stop Loss ${stepper('sl', st.stop_loss_price ? fmtP(sym, st.stop_loss_price) : '', pstep)}</label>
-        <label>Take Profit ${stepper('tp', st.take_profit_price ? fmtP(sym, st.take_profit_price) : '', pstep)}</label></div>
+      <div class="row"><label>Stop Loss ${stepper('sl', lvl(st.stop_loss_price), step)}</label>
+        <label>Take Profit ${stepper('tp', lvl(st.take_profit_price), step)}</label></div>
       <button class="btn ghost block" id="psModify">Lưu SL / TP</button>
       <div style="height:14px"></div>
-      <div class="row"><label>Khối lượng đóng ${stepper('cvol', p.volume, (c && c.volume_step) || '0.01')}</label></div>
-      <button class="btn ${sideOf(p) === 'buy' ? 'sell' : 'buy'} block" id="psClose">Đóng lệnh @ <b id="psPx">—</b></button>`, (el) => {
-      const cur = () => S.ticks.get(sym);
-      bindSteppers(el, { sl: () => (cur() ? cur().bid : 0), tp: () => (cur() ? cur().bid : 0) });
+      <div class="row"><label>Khối lượng đóng ${stepper('cvol', p.volume, c.volume_step || '0.01')}</label></div>
+      <button class="btn ${sideOf(p) === 'buy' ? 'sell' : 'buy'} block" id="psClose">Đóng lệnh @ <b id="psPx">—</b></button>`, (el, close) => {
+      const bid = () => (S.ticks.get(sym) || { bid: 0 }).bid;
+      bindSteppers(el, { sl: bid, tp: bid });
       sheetUpdater = () => {
-        const t = cur();
         const pnl = posPnl(p);
-        el.querySelector('#psPnl').textContent = isNaN(pnl) ? '…' : `${fmtM(pnl)} ${S.currency}`;
-        el.querySelector('#psPnl').className = pnl >= 0 ? 'up' : 'down';
-        if (t) el.querySelector('#psPx').textContent = fmtP(sym, sideOf(p) === 'buy' ? t.bid : t.ask);
+        setText($('#psPnl', el), isNaN(pnl) ? '…' : `${fmtM(pnl)} ${S.currency}`);
+        setClass($('#psPnl', el), pnl >= 0 ? 'up' : 'down');
+        setText($('#psPx', el), fmtP(sym, closePx(p)));
       };
       sheetUpdater();
-      el.querySelector('#psModify').addEventListener('click', async (e) => {
-        const sl = el.querySelector('[name=sl]').value.trim(), tp = el.querySelector('[name=tp]').value.trim();
-        e.target.disabled = true;
-        try {
-          let r;
-          if (st.order) {
-            r = await api('PATCH', `/api/orders/${encodeURIComponent(st.order.order_id)}`, { stop_loss_price: sl || null, take_profit_price: tp || null });
-          } else {
-            if (!sl && !tp) throw new Error('Nhập SL hoặc TP');
-            r = await api('POST', '/api/orders', { type: 'sltp', position_id: p.position_id, stop_loss_price: sl, take_profit_price: tp });
-          }
-          toast('Đã gửi sửa SL/TP');
-          watchOp(r);
-          closeSheet();
-        } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+      const modify = $('#psModify', el), closeBtn = $('#psClose', el);
+      modify.addEventListener('click', async () => {
+        if (await hold(modify, () => setPositionSlTp(p, valueOf(el, 'sl') || null, valueOf(el, 'tp') || null))) close();
       });
-      el.querySelector('#psClose').addEventListener('click', async (e) => {
-        const v = el.querySelector('[name=cvol]').value.trim();
-        const full = Number(v) >= Number(p.volume);
-        e.currentTarget.disabled = true;
-        try {
-          const q = new URLSearchParams({ instrument: p.instrument, direction: sideOf(p) });
-          if (!full) q.set('volume', v);
-          const r = await api('DELETE', `/api/positions/${encodeURIComponent(p.position_id)}?${q}`);
-          toast(`Đã gửi đóng #${p.position_id}${full ? '' : ' (' + v + ')'}`);
-          watchOp(r);
-          closeSheet();
-        } catch (err) { toast(err.message, 'err'); e.target.disabled = false; }
-      });
+      closeBtn.addEventListener('click', async () => { if (await hold(closeBtn, () => closePosition(p, valueOf(el, 'cvol')))) close(); });
     });
   }
 
   function pendingSheet(o) {
     if (!o) return;
-    const sym = o.instrument, d = digits(sym), pstep = (10 ** -d).toFixed(d);
+    const sym = o.instrument, step = pointOf(sym);
+    const lvl = (v) => (v ? fmtP(sym, v) : '');
     openSheet(`
       <h3>${esc(sym)} <span class="side ${sideOf(o)} small">${sideOf(o)} ${esc(o.order_type || o.type)} ${esc(o.volume)}</span></h3>
       <div class="sheet-info">
         <span>ID</span><span>#${esc(o.order_id)}</span>
         <span>Đặt lúc</span><span>${fmtT(o.create_time)}</span>
       </div>
-      <div class="row"><label>Giá đặt ${stepper('price', fmtP(sym, o.price), pstep)}</label></div>
-      <div class="row"><label>Stop Loss ${stepper('sl', o.stop_loss_price ? fmtP(sym, o.stop_loss_price) : '', pstep)}</label>
-        <label>Take Profit ${stepper('tp', o.take_profit_price ? fmtP(sym, o.take_profit_price) : '', pstep)}</label></div>
+      <div class="row"><label>Giá đặt ${stepper('price', fmtP(sym, o.price), step)}</label></div>
+      <div class="row"><label>Stop Loss ${stepper('sl', lvl(o.stop_loss_price), step)}</label>
+        <label>Take Profit ${stepper('tp', lvl(o.take_profit_price), step)}</label></div>
       <button class="btn primary block" id="poModify">Sửa lệnh</button><div style="height:10px"></div>
-      <button class="btn danger block" id="poCancel">Huỷ lệnh</button>`, (el) => {
-      bindSteppers(el, { sl: () => Number(o.price), tp: () => Number(o.price) });
-      el.querySelector('#poModify').addEventListener('click', async () => {
-        const v = (n) => el.querySelector(`[name=${n}]`).value.trim();
-        try {
-          const r = await api('PATCH', `/api/orders/${encodeURIComponent(o.order_id)}`, { price: v('price'), stop_loss_price: v('sl') || null, take_profit_price: v('tp') || null });
-          toast('Đã gửi sửa lệnh'); watchOp(r); closeSheet();
-        } catch (err) { toast(err.message, 'err'); }
+      <button class="btn danger block" id="poCancel">Huỷ lệnh</button>`, (el, close) => {
+      const at = () => Number(o.price);
+      bindSteppers(el, { sl: at, tp: at });
+      const modify = $('#poModify', el), cancel = $('#poCancel', el);
+      modify.addEventListener('click', async () => {
+        const body = { price: valueOf(el, 'price'), stop_loss_price: valueOf(el, 'sl') || null, take_profit_price: valueOf(el, 'tp') || null };
+        if (await hold(modify, () => modifyPending(o, body))) close();
       });
-      el.querySelector('#poCancel').addEventListener('click', async () => {
-        try {
-          const r = await api('DELETE', `/api/orders/${encodeURIComponent(o.order_id)}`);
-          toast('Đã gửi huỷ lệnh'); watchOp(r); closeSheet();
-        } catch (err) { toast(err.message, 'err'); }
-      });
+      cancel.addEventListener('click', async () => { if (await hold(cancel, () => cancelPending(o))) close(); });
     });
   }
 
-  window.WT.boot();
+  boot();
 })();

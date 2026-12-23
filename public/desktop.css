@@ -40,7 +40,8 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-table td { padding: 5px 8px; border-bottom: 1px solid var(--row-line); white-space: nowrap; }
 .d-table tr:hover td { background: var(--row-hover); }
 .d-quotes td { cursor: pointer; }
-.d-quotes tr.sel td { background: var(--row-sel); }
+.d-quotes tr.sel { background: var(--row-sel); }
+.d-quotes tr.sel td { background: none; } /* stays selected under the mouse, and even while old prices are dimmed */
 .d-quotes td:nth-child(2), .d-quotes td:nth-child(3) { font-weight: 600; text-align: right; }
 .d-quotes th:nth-child(2), .d-quotes th:nth-child(3), .d-quotes td:nth-child(4), .d-quotes th:nth-child(4) { text-align: right; }
 .d-quotes td:nth-child(4) { color: var(--muted); font-size: 11px; }
@@ -62,6 +63,7 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-bs .btn { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 4px; }
 .d-bs .btn b { font-size: 16px; font-variant-numeric: tabular-nums; }
 .d-acct { padding: 10px; font-size: 13px; }
+body.desktop .d-logout-all { margin: 0 10px 12px; font-size: 12px; }
 
 .d-tabs { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--bg2); flex: none; }
 .d-tabs > button { padding: 5px 10px; border-radius: 6px; color: var(--muted); font-size: 12px; }
@@ -73,12 +75,12 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-grid .act { display: flex; gap: 4px; align-items: center; }
 .d-grid .act button { padding: 2px 7px; border-radius: 5px; background: var(--bg3); font-size: 11px; }
 .d-grid .act button.x { color: var(--down); }
+.d-grid .act button:disabled { opacity: .35; }
 .d-grid .act input { width: 56px; padding: 2px 4px; font-size: 11px; border-radius: 5px; text-align: center; }
 .d-grid td.edit { cursor: pointer; text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }
 .d-grid td.edit:hover { color: var(--accent); }
 .d-hist-sum { padding: 6px 10px; display: flex; gap: 24px; color: var(--muted); }
 .d-hist-sum b { color: var(--text); }
-#dHistMore { margin: 8px 10px; }
 
 .d-modal { position: fixed; z-index: 21; top: 50%; left: 50%; transform: translate(-50%, -50%); background: var(--bg2); border: 1px solid var(--line);
   border-radius: 12px; padding: 16px; width: 420px; max-width: 92vw; max-height: 80vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
@@ -118,3 +120,7 @@ body.desktop .chip.danger { color: var(--down); border: 1px solid var(--down); b
 .d-only { display: flex; align-items: center; gap: 5px; margin-left: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; }
 .d-only input { width: auto; margin: 0; accent-color: var(--up); }
 .d-only:has(input:checked) { color: var(--text); }
+
+/* no connection, see style.css */
+#dQuotes td, .d-pnl, [data-f=pnl] { transition: opacity .3s; }
+.stale #dQuotes [data-f], .stale .d-pnl, .stale [data-f=pnl] { opacity: .4; transition: opacity .3s 1.2s; }

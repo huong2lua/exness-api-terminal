@@ -71,6 +71,7 @@ class FakeWs extends EventEmitter {
     }
     if (m.subscribe && m.subscribe.event === 'account_state') this.acct = true;
   }
+  ping() { setTimeout(() => this.emit('pong'), 5); }
   terminate() { this.close(); }
   close() {
     clearInterval(this.timer);
@@ -83,6 +84,9 @@ class FakeWs extends EventEmitter {
 class MockClient {
   constructor({ accountId }) { this.accountId = String(accountId || '12345678'); this.accessPoint = 'https://mock.local'; }
   async discover() { return this.accessPoint; }
+  forgetAccessPoint() {}
+  async loadLimits() { return this.limits(); }
+  methodLimits() { return {}; }
   async account() {
     return { account_id: this.accountId, account_name: 'Mock', account_type: 'Standard', is_demo: true, stream_id: 'x', create_date: '2025-01-01T00:00:00+00:00',
       settings: { currency: 'USD', leverage: '500', account_status: 'active', trade_mode: 'enabled', execution_mode: 'market', margin_call_level: '60', stopout_level: '0' } };
