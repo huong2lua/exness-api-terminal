@@ -20,7 +20,7 @@ Trình duyệt ──HTTPS/WSS──► Caddy ──► Node.js (127.0.0.1:3000)
 - Báo giá realtime, thêm/xoá/sắp xếp symbol, xem thông số symbol.
 - Biểu đồ nến M1…MN, tự tải nến cũ khi kéo về trước, tự vá phần nến bị thiếu sau khi mất mạng.
 - Đặt lệnh Market, Buy/Sell Limit, Buy/Sell Stop kèm SL/TP. Kéo đường lệnh trên biểu đồ để sửa giá, SL, TP.
-- Đóng toàn bộ hoặc một phần, đặt SL về giá vào (BE), đóng/huỷ hàng loạt theo nhóm.
+- Đóng toàn bộ hoặc một phần, đặt SL về giá vào (BE), đặt một mức TP / SL chung cho nhiều lệnh cùng mã, đóng/huỷ hàng loạt theo nhóm.
 - Lãi/lỗ realtime quy về tiền tệ của tài khoản, số dư, equity, ký quỹ.
 - Lịch sử giao dịch hôm nay / 7 / 30 ngày.
 

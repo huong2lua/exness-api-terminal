@@ -6,7 +6,7 @@
     toast, digits, decimals, fmtP, fmtM, fmtT, sideOf, boot, logout, setWatch,
     posById, orderById, pendingOrders, sltpOf, closePx, posPnl, floatingPnl, accountRows, leverageText, beCandidates, pendLabel, pendingOk,
     isBusy, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkGroup, bulkSize, bulkHtml, bulkRun, loadHistory, openInfoFor, dealTotals, createChart,
+    bulkGroup, bulkSize, bulkHtml, bulkRun, bulkLevelHtml, bulkLevelInit, loadHistory, openInfoFor, dealTotals, createChart,
   } = window.WT;
 
   const D = {
@@ -453,9 +453,18 @@
 
   /* ------------------------------------------------------------ bulk */
   $('#dBulkBar').addEventListener('click', (e) => {
-    const kind = e.target.dataset.bulk;
+    const { bulk: kind, level } = e.target.dataset;
+    if (level) levelDialog(level);
     if (kind) confirmBulk(bulkGroup(kind, kind === 'sym' ? S.chart.sym : undefined));
   });
+
+  function levelDialog(kind) {
+    if (!S.positions.length) return toast('Không có lệnh mở');
+    openModal(`${bulkLevelHtml(kind)}<div class="actions"><button class="btn ghost" data-close>Huỷ</button><button class="btn primary" id="mGo"></button></div>`, (m, close) => {
+      bulkLevelInit(m, kind, $('#mGo', m), close);
+      $('[name=blPrice]', m).focus();
+    });
+  }
 
   function confirmBulk(g) {
     if (!bulkSize(g)) return toast('Không có lệnh nào phù hợp');

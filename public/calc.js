@@ -158,6 +158,18 @@
     if (kind === 'sl') return side === 'buy' ? price < t.bid : price > t.ask;
     return side === 'buy' ? price > t.bid : price < t.ask;
   }
+  /**
+   * One SL / TP price for many positions of a symbol: which can take it now, which cannot, which have it already.
+   * @param current (position) => its SL / TP now
+   */
+  function splitLevel(positions, kind, price, t, current) {
+    const out = { ok: [], bad: [], same: [] };
+    for (const p of positions) {
+      const to = Number(current(p)) === price ? 'same' : levelOk(sideOf(p), kind, price, t) ? 'ok' : 'bad';
+      out[to].push(p);
+    }
+    return out;
+  }
 
   /* ------------------------------------------------------------ history */
   function dealTotals(deals) {
@@ -180,6 +192,6 @@
   return {
     TFS, TF_SEC, fmtFixed, fmtM, fmtT, fmtClock, fmtDur, decimals,
     toBar, dedupe, applyTick, skipsBars, missingBars, mergeTail, nextCloseMs,
-    sideOf, isSltp, rawPnl, converter, spreadPts, pendingOk, levelKind, levelOk, dealTotals, openDeals,
+    sideOf, isSltp, rawPnl, converter, spreadPts, pendingOk, levelKind, levelOk, splitLevel, dealTotals, openDeals,
   };
 });

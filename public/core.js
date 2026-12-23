@@ -707,14 +707,19 @@
     return `<h3>${esc(g.title)}</h3><p class="muted small">${sums.join(' · ')}</p><div class="confirm-list">${rows.join('')}</div>`;
   }
 
-  function bulkRun(g) {
+  const LEVEL_FIELD = { sl: 'stop_loss_price', tp: 'take_profit_price' };
+  /** @param g a bulkGroup(), or { level: { kind: 'sl' | 'tp', price, list } } for one price on many positions */
+  function bulkRun({ close = [], cancel = [], be = [], level }) {
+    const setTo = (kind, p, price) => {
+      const { order } = sltpOf(p);
+      return { position_id: p.position_id, order_id: order && order.order_id, [LEVEL_FIELD[kind]]: fmtP(p.instrument, price) };
+    };
+    const levels = (kind) => (level && level.kind === kind ? level.list.map((p) => setTo(kind, p, level.price)) : []);
     const body = {
-      close: g.close.map((p) => ({ id: p.position_id, instrument: p.instrument, direction: sideOf(p) })),
-      cancel: g.cancel.map((o) => o.order_id),
-      sl: g.be.map((p) => {
-        const { order } = sltpOf(p);
-        return { position_id: p.position_id, order_id: order && order.order_id, stop_loss_price: fmtP(p.instrument, p.open_price) };
-      }),
+      close: close.map((p) => ({ id: p.position_id, instrument: p.instrument, direction: sideOf(p) })),
+      cancel: cancel.map((o) => o.order_id),
+      sl: [...be.map((p) => setTo('sl', p, p.open_price)), ...levels('sl')],
+      tp: levels('tp'),
     };
     return act('bulk', () => api('POST', '/api/bulk', body, 180e3), (r) => {
       const bad = r.results.filter((x) => !x.ok);
@@ -722,6 +727,81 @@
       bad.slice(0, 3).forEach((x) => toast(`#${x.id}: ${x.error}`, 'err'));
       setTimeout(refreshSnapshot, 2000);
     });
+  }
+
+  /** Dialog that puts one SL or TP price on the open positions of a symbol. Goes into the page's own sheet / modal. */
+  function bulkLevelHtml(kind) {
+    const syms = [...new Set(S.positions.map((p) => p.instrument))].sort();
+    const name = kind === 'sl' ? 'Stop Loss' : 'Take Profit';
+    const pick = syms.includes(S.chart.sym) ? S.chart.sym : syms[0];
+    return `<h3>${kind.toUpperCase()} hàng loạt</h3>
+      <div class="row"><label>Symbol<select name="blSym">${syms.map((s) => `<option${s === pick ? ' selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+        <label>Giá ${name}<input name="blPrice" inputmode="decimal" autocomplete="off"></label></div>
+      <div class="seg mini" data-f="side"><button type="button" data-s="" class="on">Tất cả</button><button type="button" data-s="buy">BUY</button><button type="button" data-s="sell">SELL</button></div>
+      <p class="muted small" data-f="sum"></p><div class="confirm-list" data-f="list"></div>`;
+  }
+  /** @param btn the page's confirm button, @param close closes the dialog */
+  function bulkLevelInit(el, kind, btn, close) {
+    const f = (name) => $(`[data-f=${name}]`, el);
+    const symEl = $('[name=blSym]', el), priceEl = $('[name=blPrice]', el);
+    let side = '', seen = '', sending = false;
+
+    function read() {
+      const sym = symEl.value, raw = Number(priceEl.value.trim().replace(',', '.'));
+      const price = raw > 0 ? Number(raw.toFixed(digits(sym))) : 0;
+      const all = S.positions.filter((p) => p.instrument === sym && (!side || sideOf(p) === side));
+      const split = price ? C.splitLevel(all, kind, price, S.ticks.get(sym), (p) => sltpOf(p)[LEVEL_FIELD[kind]]) : { ok: [], bad: [], same: [] };
+      return { sym, price, all, ...split, key: JSON.stringify([sym, price, split.ok.map((p) => p.position_id)]) };
+    }
+    function show() {
+      const v = read(), K = kind.toUpperCase();
+      seen = v.key;
+      const t = S.ticks.get(v.sym);
+      priceEl.placeholder = t ? fmtP(v.sym, t.bid) : '';
+      const pnl = (p) => pnlAt(p, v.price);
+      const money = (x) => (isNaN(x) ? '…' : `<b class="${x >= 0 ? 'up' : 'down'}">${fmtM(x)}</b>`);
+      f('sum').innerHTML = !v.all.length ? 'Không có lệnh nào phù hợp'
+        : !v.price ? `${v.all.length} lệnh. Nhập giá ${K} chung, ${kind === 'sl' ? 'TP' : 'SL'} giữ nguyên.`
+          : [
+            `Đặt cho ${v.ok.length}/${v.all.length} lệnh`,
+            v.ok.length && `Lãi/lỗ ước tính khi khớp ${money(v.ok.reduce((a, p) => a + pnl(p), 0))} ${esc(S.currency)}`,
+            v.bad.length && `Bỏ qua ${v.bad.length} lệnh: giá không hợp lệ so với giá hiện tại`,
+            v.same.length && `${v.same.length} lệnh đã ở giá này`,
+          ].filter(Boolean).join(' · ');
+      const row = (p, skip) => {
+        const old = sltpOf(p)[LEVEL_FIELD[kind]];
+        const right = !v.price ? `${K} ${old ? fmtP(p.instrument, old) : '—'}` : skip || `${K} ${old ? fmtP(p.instrument, old) : '—'} → <b>${fmtP(p.instrument, v.price)}</b> (${money(pnl(p))})`;
+        return `<div${skip ? ' class="muted"' : ''}><span><span class="side ${sideOf(p)}">${sideOf(p)}</span> ${esc(p.volume)} @ ${fmtP(p.instrument, p.open_price)}</span><span>${right}</span></div>`;
+      };
+      f('list').innerHTML = (v.price ? [...v.ok.map((p) => row(p)), ...v.bad.map((p) => row(p, 'bỏ qua')), ...v.same.map((p) => row(p, 'đã đặt'))] : v.all.map((p) => row(p))).join('');
+      if (sending) return;
+      btn.disabled = !v.ok.length;
+      btn.textContent = v.ok.length ? `Đặt ${K} cho ${v.ok.length} lệnh` : `Đặt ${K}`;
+    }
+
+    priceEl.addEventListener('input', show);
+    symEl.addEventListener('change', () => { priceEl.value = ''; show(); }); // a price means nothing for another symbol
+    f('side').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-s]');
+      if (!b) return;
+      side = b.dataset.s;
+      $$('button', f('side')).forEach((x) => x.classList.toggle('on', x === b));
+      show();
+    });
+    btn.addEventListener('click', async () => {
+      const v = read();
+      // the market or the positions moved since the list was drawn: never send something else than what was shown
+      if (v.key !== seen) { show(); toast('Danh sách lệnh vừa thay đổi, kiểm tra lại rồi xác nhận'); return; }
+      sending = true;
+      btn.disabled = priceEl.disabled = symEl.disabled = true;
+      btn.textContent = 'Đang gửi…';
+      const ok = await bulkRun({ level: { kind, price: v.price, list: v.ok } });
+      sending = false;
+      if (ok) return close();
+      priceEl.disabled = symEl.disabled = false;
+      show();
+    });
+    show();
   }
 
   /* ------------------------------------------------------------ history */
@@ -762,6 +842,6 @@
     api, toast, digits, fmtP, cond, boot, logout, setWatch, resubscribe, updateTitle,
     posById, orderById, pendingOrders, sltpOf, pnlAt, closePx, posPnl, floatingPnl, accountRows, leverageText, beCandidates, pendLabel,
     isBusy, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkGroup, bulkSize, bulkHtml, bulkRun, loadHistory, openInfoFor, loadCandles,
+    bulkGroup, bulkSize, bulkHtml, bulkRun, bulkLevelHtml, bulkLevelInit, loadHistory, openInfoFor, loadCandles,
   };
 })();

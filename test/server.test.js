@@ -158,6 +158,17 @@ test('bad input is refused before anything is sent to Exness', async (t) => {
   assert.strictEqual(snap.positions[0].volume, '0.5');
   const r = await b.call('POST', '/api/bulk', { sl: [{ position_id: snap.positions[0].position_id }], cancel: ['..'], close: [{ id: snap.positions[0].position_id, instrument: 'GONE', direction: 'buy' }] });
   assert.deepStrictEqual(r.data.results.map((x) => [x.kind, x.ok]), [['sl', false], ['cancel', false], ['close', true]]);
+
+  // one TP for a position, then an SL: each keeps the other
+  await b.call('POST', '/api/positions', market);
+  const find = async () => { const x = (await b.call('GET', '/api/snapshot')).data; return { p: x.positions[0], o: x.orders.find((o) => o.order_type === 'sltp') }; };
+  const id = (await find()).p.position_id;
+  const tp = await b.call('POST', '/api/bulk', { tp: [{ position_id: id, take_profit_price: '9.5' }, { position_id: id, take_profit_price: 'x' }] });
+  assert.deepStrictEqual(tp.data.results.map((x) => [x.kind, x.ok]), [['tp', true], ['tp', false]]);
+  const sl = await b.call('POST', '/api/bulk', { sl: [{ position_id: id, order_id: (await find()).o.order_id, stop_loss_price: '0.5' }] });
+  assert.deepStrictEqual(sl.data.results.map((x) => [x.kind, x.ok]), [['sl', true]]);
+  const { o } = await find();
+  assert.deepStrictEqual([o.stop_loss_price, o.take_profit_price], ['0.5', '9.5']);
 });
 
 test('pages always revalidate, versioned files are kept, everything is compressed', async (t) => {

@@ -124,3 +124,12 @@ test('the spread is counted in points of the symbol', () => {
   assert.strictEqual(C.spreadPts({ bid: 64000.1, ask: 64018.1 }, 2), 1800);
   assert.strictEqual(C.spreadPts({ bid: 1.1, ask: 1.1 }, 5), 0);
 });
+
+test('one SL / TP for many positions goes only where it is valid and new', () => {
+  const t = { bid: 100, ask: 101 };
+  const pos = [{ id: 1, side: 'buy' }, { id: 2, side: 'sell' }, { id: 3, side: 'buy', tp: '105.0' }].map((p) => ({ ...p, direction: p.side }));
+  const ids = (r) => [r.ok, r.bad, r.same].map((l) => l.map((p) => p.id));
+  assert.deepStrictEqual(ids(C.splitLevel(pos, 'tp', 105, t, (p) => p.tp)), [[1], [2], [3]]);
+  assert.deepStrictEqual(ids(C.splitLevel(pos, 'sl', 105, t, () => undefined)), [[2], [1, 3], []]);
+  assert.deepStrictEqual(ids(C.splitLevel(pos, 'tp', 100.5, t, () => null)), [[1, 2, 3], [], []], 'between bid and ask');
+});

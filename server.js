@@ -420,7 +420,7 @@ app.delete('/api/positions/:id', auth, async (req, res) => {
 
 app.get('/api/operations/:id', auth, async (req, res) => res.json(await req.s.client.operation(idOf(req.params.id, 'Mã'))));
 
-// Bulk close / cancel / SL, all three at once. Each kind has its own rate limit at Exness and the client's Limiter
+// Bulk close / cancel / SL / TP, all at once. Each kind has its own rate limit at Exness and the client's Limiter
 // keeps every call within it, so closing never waits for a long list of cancellations.
 const BULK_CONCURRENCY = 4; // per kind
 async function pool(items, fn) {
@@ -448,14 +448,16 @@ app.post('/api/bulk', auth, async (req, res) => {
       return { kind, id: String(id), ok: false, error: e.body?.error_message || e.message };
     }
   };
+  // [{ position_id, order_id?, stop_loss_price }] sets the SL and keeps the TP; the same with take_profit_price for the TP
+  const setLevel = (kind, field) => pool(items(b[kind]), (x) => run(kind, x.position_id, async () => {
+    const level = { [field]: num(x[field], `giá ${kind.toUpperCase()}`, { required: true }) };
+    return x.order_id
+      ? s.client.modifyOrder(idOf(x.order_id, 'Mã lệnh'), level)
+      : s.client.placeOrder({ type: 'sltp', position_id: idOf(x.position_id, 'Mã lệnh'), ...level });
+  }));
   const results = (await Promise.all([
-    // [{ position_id, order_id?, stop_loss_price }] — set SL (e.g. breakeven), keep TP
-    pool(items(b.sl), (x) => run('sl', x.position_id, async () => {
-      const level = { stop_loss_price: num(x.stop_loss_price, 'giá SL', { required: true }) };
-      return x.order_id
-        ? s.client.modifyOrder(idOf(x.order_id, 'Mã lệnh'), level)
-        : s.client.placeOrder({ type: 'sltp', position_id: idOf(x.position_id, 'Mã lệnh'), ...level });
-    })),
+    setLevel('sl', 'stop_loss_price'),
+    setLevel('tp', 'take_profit_price'),
     pool(items(b.cancel), (id) => run('cancel', id, async () => s.client.cancelOrder(idOf(id, 'Mã lệnh')))),
     pool(items(b.close), (p) => run('close', p.id, async () => s.client.closePosition(idOf(p.id, 'Mã lệnh'), await closeParams(s, p.instrument, p.direction)))),
   ])).flat();

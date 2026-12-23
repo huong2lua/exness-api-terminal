@@ -6,7 +6,7 @@
     toast, digits, decimals, fmtP, fmtM, fmtT, fmtClock, sideOf, cond, boot, logout, setWatch,
     posById, orderById, pendingOrders, sltpOf, closePx, posPnl, floatingPnl, accountRows, leverageText, beCandidates, pendingOk,
     isBusy, sendMarket, sendPending, setPositionSlTp, modifyPending, cancelPending, closePosition,
-    bulkGroup, bulkSize, bulkHtml, bulkRun, loadHistory, openInfoFor, dealTotals, createChart,
+    bulkGroup, bulkSize, bulkHtml, bulkRun, bulkLevelHtml, bulkLevelInit, loadHistory, openInfoFor, dealTotals, createChart,
   } = window.WT;
 
   /** Button off until its request is answered. */
@@ -250,15 +250,21 @@
       ...symsOf(S.positions).map((sym) => bulkGroup('sym', sym)),
       bulkGroup('pending'), bulkGroup('everything'),
     ];
-    openSheet(`<h3>Thao tác hàng loạt</h3><div class="menu">${groups.map((g, i) => {
+    openSheet(`<h3>Thao tác hàng loạt</h3><div class="menu">${['tp', 'sl'].map((k) => `<button data-level="${k}" ${S.positions.length ? '' : 'disabled style="opacity:.4"'}>${k.toUpperCase()} hàng loạt (cùng một giá)<span class="sub">${S.positions.length}</span></button>`).join('')}${groups.map((g, i) => {
       const n = bulkSize(g);
       return `<button data-i="${i}" ${n ? '' : 'disabled style="opacity:.4"'}>${esc(g.title)}<span class="sub">${n}</span></button>`;
     }).join('')}</div>`, (el) => {
       $('.menu', el).addEventListener('click', (e) => {
+        const l = e.target.closest('button[data-level]');
+        if (l) return levelSheet(l.dataset.level);
         const b = e.target.closest('button[data-i]');
         if (b && !b.disabled) confirmBulk(groups[Number(b.dataset.i)]);
       });
     });
+  }
+
+  function levelSheet(kind) {
+    openSheet(`${bulkLevelHtml(kind)}<button class="btn primary block" id="blGo"></button>`, (el, close) => bulkLevelInit(el, kind, $('#blGo', el), close));
   }
 
   function confirmBulk(g) {
