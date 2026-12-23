@@ -150,3 +150,27 @@ test('internal addresses are recognised, and a name pointing at one is refused a
   t.after(() => ws.terminate());
   await assert.rejects(new Promise((ok2, no) => { ws.on('open', ok2); ws.on('error', no); }), { code: 'EINTERNAL' });
 });
+
+test('an instant order takes its price when it leaves, after the rate-limit wait; a re-send repeats it', async (t) => {
+  quiet(t);
+  const api = await fakeApi(t, (req, res, n) => (n === 2 ? req.socket.destroy() : ok(res)));
+  api.client.limiter.configure({ methods: ['openPosition', 'closePosition'].map((op) => ({ api_operation_id: op, rate_limit: { limit: 1, window_seconds: 0.1 } })) });
+  let price = 100;
+  const at = () => ({ price: String(price), deviation: '5' });
+  const both = [api.client.openPosition({ side: 'buy' }, at), api.client.openPosition({ side: 'sell' }, at)];
+  await both[0];
+  price = 101; // while the second one waits its turn
+  setTimeout(() => { price = 102; }, 200);
+  await both[1];
+  assert.deepStrictEqual(api.seen.map((r) => JSON.parse(r.body).price), ['100', '101', '101']);
+  await api.client.closePosition('5', { volume: '0.01' }, at);
+  assert.match(api.seen[3].url, /\/positions\/5\?volume=0\.01&price=\d+&deviation=5$/);
+});
+
+test('price and allowed deviation of an instant order', () => {
+  const { quote } = require('../src/quote');
+  assert.deepStrictEqual(quote({ bid: 3999.84, ask: 4000 }, 'buy', 3), { price: '4000.000', deviation: '800' }, '0.02% of the price');
+  assert.deepStrictEqual(quote({ bid: 1.08, ask: 1.081 }, 'sell', 5), { price: '1.08000', deviation: '200' }, 'wide spread');
+  assert.strictEqual(quote({ bid: 0.5, ask: 0.5001 }, 'sell', 4).deviation, '20', 'never less than 20');
+  assert.strictEqual(quote({ bid: 3999.84, ask: 4000 }, 'buy', 3, 50).deviation, '50', 'fixed by the user');
+});

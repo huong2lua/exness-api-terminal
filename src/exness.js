@@ -236,8 +236,9 @@ class ExnessClient {
    * One logical call. A trading call gets a single idempotency key: if the connection breaks right after sending
    * (typically a kept-alive connection the other side had just closed), it is sent once more with the same key,
    * which Exness answers with the first operation instead of executing it twice. Nothing is re-sent after a timeout.
+   * `atSend` gives further body fields (or query parameters, without a body) once the rate limit lets the call go.
    */
-  async request(method, path, { query, body, host } = {}) {
+  async request(method, path, { query, body, host, atSend } = {}) {
     method = method.toUpperCase();
     const mutating = method !== 'GET';
     const op = host ? null : this.limiter.opFor(method, path);
@@ -259,6 +260,11 @@ class ExnessClient {
         const q = performance.now();
         await this.limiter.acquire(op);
         queued += performance.now() - q;
+      }
+      if (atSend && !resent) { // a re-send must be the same bytes: it has the same idempotency key
+        const late = atSend();
+        if (body !== undefined) call.bodyBuf = Buffer.from(JSON.stringify({ ...body, ...late }), 'utf8');
+        else call.fullPath = path + qs({ ...query, ...late });
       }
       try {
         const r = await this._send(method, call);
@@ -410,8 +416,9 @@ class ExnessClient {
   snapshot() {
     return this.request('GET', `/v1/trading${this.acct}/snapshot`);
   }
-  openPosition(body) {
-    return this.request('POST', `/v1/trading${this.acct}/positions`, { body });
+  /** @param [atSend] () => { price, deviation }, for instant execution */
+  openPosition(body, atSend) {
+    return this.request('POST', `/v1/trading${this.acct}/positions`, { body, atSend });
   }
   placeOrder(body) {
     return this.request('POST', `/v1/trading${this.acct}/orders`, { body });
@@ -422,9 +429,9 @@ class ExnessClient {
   cancelOrder(orderId) {
     return this.request('DELETE', `/v1/trading${this.acct}/orders/${encodeURIComponent(orderId)}`);
   }
-  closePosition(positionId, { volume, price, deviation, close_by_position_id } = {}) {
+  closePosition(positionId, { volume, price, deviation, close_by_position_id } = {}, atSend) {
     return this.request('DELETE', `/v1/trading${this.acct}/positions/${encodeURIComponent(positionId)}`, {
-      query: { volume, price, deviation, close_by_position_id },
+      query: { volume, price, deviation, close_by_position_id }, atSend,
     });
   }
   operation(operationId) {

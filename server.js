@@ -6,6 +6,7 @@ const http = require('http');
 const express = require('express');
 const compression = require('compression');
 const { WebSocketServer } = require('ws');
+const { quote } = require('./src/quote');
 const { ExnessClient: RealClient, ApiError, NetError } = require('./src/exness');
 const { isLoopback, isStrong, startupError, safeEqual, sessionEpoch, LoginGuard, Totp } = require('./src/auth');
 const { Sessions, refused } = require('./src/sessions');
@@ -322,35 +323,37 @@ app.get('/api/snapshot', auth, async (req, res) => res.json(await req.s.hub.snap
 /* Trading                                                             */
 /* ------------------------------------------------------------------ */
 /**
- * Instant execution (exec_mode "instant") requires a requested price + deviation.
+ * Instant execution (exec_mode "instant") requires a requested price + deviation. Returns a function that gives them,
+ * to be called at the moment the order is sent: orders in quick succession wait for the rate limit, and a price taken
+ * before that wait is refused with EXECUTION_REQUOTE. Undefined for other accounts.
  * side = the side of the deal being executed (buy fills at ask, sell fills at bid).
  */
 async function instantParams(s, instrument, side, given = {}) {
   const c = await s.hub.cond(instrument);
   const instant = String(c.exec_mode || s.account?.settings?.execution_mode || '').toLowerCase() === 'instant';
-  if (!instant) return {};
+  if (!instant) return undefined;
   const asked = num(given.price, 'giá');
-  const t = s.hub.lastTicks.get(instrument);
-  if (!asked && (!t || Date.now() - Date.parse(t.timestamp) > 120e3)) {
+  const digits = Number(c.point_digits) || 5;
+  const envDev = Number(process.env.EXN_DEFAULT_DEVIATION);
+  let deviation = str(given.deviation) === undefined ? NaN : Number(given.deviation);
+  if (!Number.isFinite(deviation) && envDev > 0) deviation = envDev;
+  const first = s.hub.lastTicks.get(instrument);
+  if (!asked && (!first || Date.now() - Date.parse(first.timestamp) > 120e3)) {
     throw new UserError(`Chưa có giá realtime cho ${instrument} (thị trường đóng cửa hoặc stream chưa kết nối)`);
   }
-  const digits = Number(c.point_digits) || 5;
-  const point = 10 ** -digits;
-  const price = asked || (side === 'buy' ? t.ask : t.bid).toFixed(digits);
-  let deviation = str(given.deviation) === undefined ? NaN : Number(given.deviation);
-  if (!Number.isFinite(deviation)) {
-    const envDev = Number(process.env.EXN_DEFAULT_DEVIATION);
-    const spreadPts = t ? Math.round((t.ask - t.bid) / point) : 0;
-    deviation = envDev > 0 ? envDev : Math.max(20, spreadPts * 2);
-  }
-  // DeviationString / InstrumentPriceString are JSON strings in the spec
-  return { price, deviation: String(Math.max(0, Math.round(deviation))) };
+  return () => {
+    const t = s.hub.lastTicks.get(instrument) || first || { bid: Number(asked), ask: Number(asked) };
+    const q = quote(t, side, digits, deviation);
+    if (asked) q.price = asked;
+    console.log(`[${s.client.accountId}] ${side} ${instrument} @${q.price} dev ${q.deviation}`);
+    return q;
+  };
 }
 
 // Closing a buy sells at bid; closing a sell buys at ask. A position on a symbol that is no longer tradable is not
 // in the list, and must still be closable.
 async function closeParams(s, instrument, direction, given) {
-  if (!s.instruments.has(instrument) || (direction !== 'buy' && direction !== 'sell')) return {};
+  if (!s.instruments.has(instrument) || (direction !== 'buy' && direction !== 'sell')) return undefined;
   return instantParams(s, instrument, direction === 'buy' ? 'sell' : 'buy', given);
 }
 
@@ -365,8 +368,8 @@ app.post('/api/positions', auth, async (req, res) => {
     comment: str(b.comment),
   });
   const instant = await instantParams(req.s, order.instrument, order.side, b);
-  console.log(`[${req.s.client.accountId}] open ${order.side} ${order.volume} ${order.instrument}${instant.price ? ` @${instant.price} dev ${instant.deviation}` : ''}`);
-  res.status(202).json(await req.s.client.openPosition({ ...order, ...instant }));
+  console.log(`[${req.s.client.accountId}] open ${order.side} ${order.volume} ${order.instrument}`);
+  res.status(202).json(await req.s.client.openPosition(order, instant));
 });
 
 app.post('/api/orders', auth, async (req, res) => {
@@ -414,8 +417,8 @@ app.delete('/api/positions/:id', auth, async (req, res) => {
   const id = idOf(req.params.id, 'Mã lệnh');
   const volume = num(req.query.volume, 'khối lượng');
   const instant = await closeParams(req.s, req.query.instrument, req.query.direction, req.query);
-  console.log(`[${req.s.client.accountId}] close #${id} ${volume || 'all'}${instant.price ? ` @${instant.price} dev ${instant.deviation}` : ''}`);
-  res.status(202).json(await req.s.client.closePosition(id, { volume, ...instant }));
+  console.log(`[${req.s.client.accountId}] close #${id} ${volume || 'all'}`);
+  res.status(202).json(await req.s.client.closePosition(id, { volume }, instant));
 });
 
 app.get('/api/operations/:id', auth, async (req, res) => res.json(await req.s.client.operation(idOf(req.params.id, 'Mã'))));
@@ -459,7 +462,7 @@ app.post('/api/bulk', auth, async (req, res) => {
     setLevel('sl', 'stop_loss_price'),
     setLevel('tp', 'take_profit_price'),
     pool(items(b.cancel), (id) => run('cancel', id, async () => s.client.cancelOrder(idOf(id, 'Mã lệnh')))),
-    pool(items(b.close), (p) => run('close', p.id, async () => s.client.closePosition(idOf(p.id, 'Mã lệnh'), await closeParams(s, p.instrument, p.direction)))),
+    pool(items(b.close), (p) => run('close', p.id, async () => s.client.closePosition(idOf(p.id, 'Mã lệnh'), {}, await closeParams(s, p.instrument, p.direction)))),
   ])).flat();
   console.log(`[${s.client.accountId}] bulk: ${results.filter((r) => r.ok).length}/${results.length} ok`);
   res.json({ results });

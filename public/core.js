@@ -449,7 +449,8 @@
     byId = null;
     if (p.account_state) S.acct = { ...S.acct, ...p.account_state };
     if (e.status && e.status !== 'success') {
-      toast(`Lệnh bị từ chối: ${e.error_message || e.status}${e.description ? ' – ' + e.description : ''}`, 'err');
+      if (/REQUOTE/.test(e.error_message)) toast('Giá vừa chạy quá độ lệch cho phép nên lệnh này không khớp. Bấm lại nếu vẫn muốn đặt.', 'err');
+      else toast(`Lệnh bị từ chối: ${e.error_message || e.status}${e.description ? ' – ' + e.description : ''}`, 'err');
     } else if (Array.isArray(p.deals)) {
       for (const d of p.deals) {
         const prof = d.profit && d.profit.amount;
